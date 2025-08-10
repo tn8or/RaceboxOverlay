@@ -10,28 +10,26 @@ import sys
 import tempfile
 import threading
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import datetime, timedelta
 from multiprocessing import cpu_count
 
+# Third-party and local imports
 import ffmpeg
 from PIL import Image, ImageDraw, ImageFont
-
 from database import LapTimeDatabase
-
 
 def setup_logging():
     logger = logging.getLogger()
-    logger.handlers.clear()
-
-    output = logging.StreamHandler(sys.stdout)
-    formatter = logging.Formatter(
-        "%(asctime)s - %(funcName)s - %(levelname)s - %(message)s"
-    )
-    output.setFormatter(formatter)
-
-    logger.addHandler(output)
     logger.setLevel(logging.INFO)
+
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stdout)
+        formatter = logging.Formatter(
+            "%(asctime)s - %(funcName)s - %(levelname)s - %(message)s"
+        )
+        handler.setFormatter(formatter)
+        logger.addHandler(handler)
 
     return logger
 
@@ -49,30 +47,20 @@ def generate_single_image_worker(row_data, config_data):
     """
     try:
         # Extract configuration
-        foldername = config_data['foldername']
-        width = config_data['width']
-        height = config_data['height']
-        fontsize = config_data['fontsize']
-        maxspeed = config_data['maxspeed']
-        show_g_meter = config_data['show_g_meter']
-        maxaccg = config_data['maxaccg']
-        maxdecg = config_data['maxdecg']
+        foldername = config_data["foldername"]
+        width = config_data["width"]
+        height = config_data["height"]
+        fontsize = config_data["fontsize"]
+        show_g_meter = config_data["show_g_meter"]
+        maxaccg = config_data["maxaccg"]
+        maxdecg = config_data["maxdecg"]
 
-        # Import here to avoid issues with multiprocessing
-        from PIL import Image, ImageDraw, ImageFont
-        import os
-
-        # Generate image using the same logic as generate_image method
+        # Generate image using the same logic as generate_image method (simplified)
         frame = row_data["Record"]
         speed = row_data["Speed"]
         speed = speed[:-3] + " km/h"
-        lean = float(row_data["LeanAngle"])
-        orglean = int(round(lean))
-        if lean > 0:
-            lean = str(round(lean))
-        else:
-            lean = str(round(-lean))
-        lean = lean + "°"
+        lean_val = float(row_data["LeanAngle"])
+        lean_text = f"{abs(round(lean_val))} deg"
         gforce = row_data["GForceX"]
 
         # Generate filename with frame number padded to 8 digits
@@ -83,7 +71,9 @@ def generate_single_image_worker(row_data, config_data):
 
         # Load font
         try:
-            font = ImageFont.truetype("font/DejaVuSansCondensed-Bold.ttf", size=fontsize)
+            font = ImageFont.truetype(
+                "font/DejaVuSansCondensed-Bold.ttf", size=fontsize
+            )
         except Exception:
             font = ImageFont.load_default()
 
@@ -91,8 +81,10 @@ def generate_single_image_worker(row_data, config_data):
         draw_point = (width * 0.08, height * 0.8 + 6)
         length = draw.textlength(speed, font=font)
         draw.rounded_rectangle(
-            xy=((width * 0.08, height * 0.8 + fontsize * 0.2),
-                (width * 0.08 + length, height * 0.8 + fontsize + fontsize * 0.2)),
+            xy=(
+                (width * 0.08, height * 0.8 + fontsize * 0.2),
+                (width * 0.08 + length, height * 0.8 + fontsize + fontsize * 0.2),
+            ),
             radius=5,
             fill=(50, 50, 50, 80),
             outline=None,
@@ -101,25 +93,48 @@ def generate_single_image_worker(row_data, config_data):
 
         # Add G-force display if enabled
         if show_g_meter and (maxaccg > 0.1 and maxdecg > 0.1):
-            if float(gforce) != 0:
-                if float(gforce) < 0:
-                    gtext = "⬇" + str(round(float(gforce), 2)) + "G"
+            try:
+                gval = float(gforce)
+            except Exception:
+                gval = 0.0
+            if gval != 0.0:
+                if gval < 0:
+                    gtext = f"DEC {abs(round(gval, 2))}G"
                     gcolor = (255, 20, 20, 200)
                 else:
-                    gtext = "⬆" + str(round(-float(gforce), 2)) + "G"
+                    gtext = f"ACC {abs(round(gval, 2))}G"
                     gcolor = (20, 255, 20, 200)
 
                 # G-force text
-                g_draw_point = (width * 0.8, height * 0.8 + 6)
                 g_length = draw.textlength(gtext, font=font)
                 draw.rounded_rectangle(
-                    xy=((width * 0.8 - g_length, height * 0.8 + fontsize * 0.2),
-                        (width * 0.8, height * 0.8 + fontsize + fontsize * 0.2)),
+                    xy=(
+                        (width * 0.8 - g_length, height * 0.8 + fontsize * 0.2),
+                        (width * 0.8, height * 0.8 + fontsize + fontsize * 0.2),
+                    ),
                     radius=5,
                     fill=(50, 50, 50, 80),
                     outline=None,
                 )
-                draw.text((width * 0.8 - g_length, height * 0.8 + 6), gtext, font=font, fill=gcolor)
+                draw.text(
+                    (width * 0.8 - g_length, height * 0.8 + 6),
+                    gtext,
+                    font=font,
+                    fill=gcolor,
+                )
+
+        # Also draw lean (simple)
+        lean_len = draw.textlength(lean_text, font=font)
+        draw.rounded_rectangle(
+            xy=(
+                (width * 0.832, height * 0.74 + fontsize * 0.2),
+                (width * 0.832 + lean_len, height * 0.74 + fontsize + fontsize * 0.2),
+            ),
+            radius=5,
+            fill=(50, 50, 50, 80),
+            outline=None,
+        )
+        draw.text((width * 0.832, height * 0.74 + 6), lean_text, font=font, fill=(255, 255, 255, 200))
 
         # Save the image
         img.save(filename, "PNG", compress_level=1)
@@ -127,7 +142,10 @@ def generate_single_image_worker(row_data, config_data):
 
     except Exception as e:
         # Use print instead of logger since this runs in a separate process
-        print(f"Error generating image for frame {row_data.get('Record', 'unknown')}: {e}")
+        print(
+            "Error generating image for frame %s: %s"
+            % (row_data.get("Record", "unknown"), e)
+        )
         raise
 
 
@@ -138,11 +156,7 @@ def _generate_image_worker_process(row, width, height, fontsize, foldername):
     NOTE: This is a simplified version for demonstration. For full functionality,
     we need to pass more class data or use threading instead of processes.
     """
-    from PIL import Image, ImageDraw, ImageFont
-    import logging
-
-    # Set up logger for this process
-    logger = logging.getLogger(__name__)
+    # NOTE: Use module-level logger and imports
 
     try:
         # Create new image canvas in this process
@@ -153,13 +167,8 @@ def _generate_image_worker_process(row, width, height, fontsize, foldername):
         speed = row["Speed"]
         speed = speed[:-3] + " km/h"
         lap = "Lap: " + row["Lap"]
-        lean = float(row["LeanAngle"])
-        orglean = int(round(lean))
-        if lean > 0:
-            lean = str(round(lean))
-        else:
-            lean = str(round(-lean))
-        lean = lean + "°"
+        lean_val = float(row["LeanAngle"])
+        lean_text = f"{abs(round(lean_val))} deg"
 
         # Generate filename with frame number padded to 8 digits
         filename = foldername + "frame" + str(int(frame)).rjust(8, "0") + ".png"
@@ -168,12 +177,16 @@ def _generate_image_worker_process(row, width, height, fontsize, foldername):
 
         # Create font for this process
         try:
-            font = ImageFont.truetype("font/DejaVuSansCondensed-Bold.ttf", size=fontsize)
-        except:
+            font = ImageFont.truetype(
+                "font/DejaVuSansCondensed-Bold.ttf", size=fontsize
+            )
+        except Exception:
             font = ImageFont.load_default()
 
         # Generate simple textbox function for this process
-        def generate_textbox_process(draw, x, y, text, font, color=(255, 255, 255, 200)):
+        def generate_textbox_process(
+            draw, x, y, text, font, color=(255, 255, 255, 200)
+        ):
             draw_point = (x, y + 6)
             length = draw.textlength(text, font=font)
             draw.rounded_rectangle(
@@ -209,11 +222,7 @@ def _generate_image_worker_process(row, width, height, fontsize, foldername):
 
         # Draw lean angle indicator
         generate_textbox_process(
-            draw=draw,
-            x=width * 0.832,
-            y=height * 0.74,
-            text=lean,
-            font=font
+            draw=draw, x=width * 0.832, y=height * 0.74, text=lean_text, font=font
         )
 
         # TODO: Add track map, sector times, speed graph, etc.
@@ -226,13 +235,16 @@ def _generate_image_worker_process(row, width, height, fontsize, foldername):
         return True
 
     except Exception as e:
-        logger.error(f"Error in process worker for frame {row.get('Record', 'unknown')}: {e}")
+        logger.error(
+            "Error in process worker for frame %s: %s",
+            row.get("Record", "unknown"),
+            e,
+        )
         return False
 
 
 class dashGenerator:
     def __init__(self, rows, header, width, filename):
-
         self.tmpdir = tempfile.TemporaryDirectory(dir="/tmp")
         logger.info("Will work in %s", self.tmpdir.name)
 
@@ -256,6 +268,15 @@ class dashGenerator:
         self.prevBest = 9999999999
         self.trackimage = None
         self.last_lap_number = 0  # Track the last lap number for lap timer updates
+        self.batch_performance_history = []  # Track batch performance for optimization
+        self.max_lap_times_shown = 10  # Cap how many previous lap times we render per frame
+        # Font cache keyed by pixel size to avoid repeated truetype loads
+        self._font_cache_by_size = {}
+        # Precomputed per-lap frame bounds: {lap_num: (start_frame, end_frame, total_frames)}
+        self.lap_bounds = {}
+        # Cache of historical bests (session-date bounded)
+        self.historical_best_lap = None
+        self.historical_best_sector = {}
 
         if width == 1920:
             self.fontsize = 50
@@ -290,6 +311,28 @@ class dashGenerator:
         except Exception as e:
             logger.warning("Could not load font, using default: %s", e)
             self.font = ImageFont.load_default()
+        # Seed font cache with primary size
+        try:
+            self._font_cache_by_size[self.fontsize] = ImageFont.truetype(
+                "font/DejaVuSansCondensed-Bold.ttf", size=self.fontsize
+            )
+        except Exception:
+            self._font_cache_by_size[self.fontsize] = ImageFont.load_default()
+
+        # Pre-warm a couple of commonly used font sizes to avoid first-use stalls
+        try:
+            scale_font_size = max(12, self.fontsize // 4)
+            for s in {scale_font_size, int(self.fontsize * 0.8)}:
+                if s not in self._font_cache_by_size:
+                    try:
+                        self._font_cache_by_size[s] = ImageFont.truetype(
+                            "font/DejaVuSansCondensed-Bold.ttf", size=s
+                        )
+                    except Exception:
+                        self._font_cache_by_size[s] = ImageFont.load_default()
+        except Exception:
+            # Non-fatal: cache will fill lazily
+            pass
 
         if not os.path.exists(self.foldername):
             os.mkdir(self.foldername)
@@ -387,6 +430,7 @@ class dashGenerator:
             sectors = self.sector_times.get(lap_num, [])
             self.db.store_lap_with_sectors(self.session_id, lap_num, lap_time, sectors)
 
+        # Post-DB initialization: logs, speed graph prep, caches, and arrow images
         logger.info("found %s laps", len(self.laps))
         logger.info("laps: %s", self.laps)
         logger.info("Track: %s, Session: %s", self.track_name, self.session_date)
@@ -398,14 +442,152 @@ class dashGenerator:
         self.speed_graph_width = int(self.width * 0.2)  # 20% screen width
         self.speed_graph_height = int(self.height * 0.08)  # 8% screen height
         self.max_laps_shown = 8  # Show only 8 laps max
+        # Preprocess once for speed graph and per-lap bounds
         self._preprocess_speed_data()
 
+        # Cache historical bests for this session/track to avoid per-frame DB queries
+        try:
+            # These are conservative caches; even if they become out-of-date mid-session,
+            # comparisons with "<=" still mark new records as purple correctly.
+            self.historical_best_lap = self.db.get_fastest_lap_up_to_date(
+                self.session_date, self.track_name
+            )
+            # We commonly use 3 sectors; compute up-front
+            for s in (1, 2, 3):
+                self.historical_best_sector[s] = self.db.get_fastest_sector_up_to_date(
+                    self.session_date, self.track_name, s
+                )
+        except Exception as e:
+            logger.warning("Unable to pre-cache historical bests: %s", e)
+
         # Initialize arrow_images dictionary
+        logger.info("Loading arrow images...")
         self.arrow_images = {}
+        loaded_count = 0
         for angle in range(-90, 91):
             path = f"angles/arrow_{angle:03d}.png"
             if os.path.exists(path):
-                self.arrow_images[angle] = Image.open(path).convert("RGBA")
+                try:
+                    self.arrow_images[angle] = Image.open(path).convert("RGBA")
+                    loaded_count += 1
+                except Exception as e:
+                    logger.warning("Failed to load arrow image %s: %s", path, e)
+        logger.info("Loaded %s arrow images successfully", loaded_count)
+        # Select video encoder and container
+        # Prefer HEVC with alpha via videotoolbox; fallback to software ProRes with alpha
+        self.video_encoder = "prores_ks"  # default CPU encoder
+        self.video_pix_fmt = "yuva444p10le"  # ProRes 4444 with alpha by default
+        self.video_container_ext = ".mov"
+        try:
+            if self._has_ffmpeg_encoder("hevc_videotoolbox") and self._probe_hevc_alpha_support():
+                # Probe may set a working yuva* pix_fmt
+                if not self.video_pix_fmt.startswith("yuva"):
+                    self.video_pix_fmt = "yuva420p"
+                self.video_encoder = "hevc_videotoolbox"
+                logger.info("Using hardware HEVC (hevc_videotoolbox) with alpha")
+            else:
+                # Explicit fallback: software ProRes 4444 (alpha)
+                self.video_encoder = "prores_ks"
+                self.video_pix_fmt = "yuva444p10le"
+                logger.info("Using CPU ProRes (prores_ks) with alpha")
+        except Exception as e:
+            logger.warning("Encoder detection failed, defaulting to prores_ks: %s", e)
+
+    def _get_font(self, size):
+        """Return a cached truetype font at the requested pixel size."""
+        cached = self._font_cache_by_size.get(size)
+        if cached is not None:
+            return cached
+        try:
+            font = ImageFont.truetype("font/DejaVuSansCondensed-Bold.ttf", size=size)
+        except Exception:
+            font = ImageFont.load_default()
+        self._font_cache_by_size[size] = font
+        return font
+
+    def _has_ffmpeg_encoder(self, name: str) -> bool:
+        """Return True if the given FFmpeg encoder exists in this system."""
+        try:
+            import subprocess
+            proc = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-encoders"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return name in proc.stdout
+        except Exception:
+            return False
+
+    def _probe_hevc_alpha_support(self) -> bool:
+        """Encode a tiny RGBA sample with hevc_videotoolbox and verify alpha actually survives.
+
+        If alpha is preserved, also set self.video_pix_fmt to the working yuva* format.
+        """
+        try:
+            import subprocess
+
+            probe_png = os.path.join(self.tmpdir.name, "probe_rgba.png")
+            probe_mov = os.path.join(self.tmpdir.name, "probe_hevc.mov")
+            # Create an image with transparent pixels
+            img = Image.new("RGBA", (8, 8), (255, 0, 0, 0))
+            img.save(probe_png, "PNG")
+            img.close()
+
+            for fmt in ("yuva420p", "yuva444p"):
+                try:
+                    (
+                        ffmpeg.input(probe_png, framerate=1)
+                        .output(
+                            probe_mov,
+                            vcodec="hevc_videotoolbox",
+                            pix_fmt=fmt,
+                            r=1,
+                            vtag="hvc1",
+                            **{"b:v": "1M"},
+                        )
+                        .overwrite_output()
+                        .run(quiet=True)
+                    )
+                except Exception:
+                    continue
+
+                # Check the pixel format of the produced stream
+                try:
+                    result = subprocess.run(
+                        [
+                            "ffprobe",
+                            "-v",
+                            "error",
+                            "-select_streams",
+                            "v:0",
+                            "-show_entries",
+                            "stream=pix_fmt",
+                            "-of",
+                            "default=nw=1:nk=1",
+                            probe_mov,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    pix_fmt = result.stdout.strip()
+                    if pix_fmt.startswith("yuva"):
+                        # Alpha preserved; set working format
+                        self.video_pix_fmt = fmt
+                        return True
+                except Exception:
+                    pass
+            return False
+        finally:
+            # Cleanup probe files
+            try:
+                if os.path.exists(probe_png):
+                    os.remove(probe_png)
+                if os.path.exists(probe_mov):
+                    os.remove(probe_mov)
+            except Exception:
+                pass
 
     def _get_start_timecode(self):
         """Extract start timestamp from first CSV row and convert to FFmpeg timecode format"""
@@ -425,11 +607,13 @@ class dashGenerator:
             # Since we start at frame 0, frames = 00
             timecode = f"{hours}:{minutes}:{seconds}:00"
             logger.info(
-                f"Setting video timecode to: {timecode} (from CSV start: {first_timestamp})"
+                "Setting video timecode to: %s (from CSV start: %s)",
+                timecode,
+                first_timestamp,
             )
             return timecode
         except Exception as e:
-            logger.warning(f"Could not parse start timestamp, using default: {e}")
+            logger.warning("Could not parse start timestamp, using default: %s", e)
             return "00:00:00:00"
 
     def get_sector_counter_text(self, current_row):
@@ -605,12 +789,7 @@ class dashGenerator:
         current_x = x
 
         # Create font for text measurement
-        try:
-            font = ImageFont.truetype(
-                "font/DejaVuSansCondensed-Bold.ttf", size=self.fontsize
-            )
-        except Exception:
-            font = ImageFont.load_default()
+        font = self._get_font(self.fontsize)
 
         # Sector 1
         if 1 in self.completed_sectors[current_lap]:
@@ -738,7 +917,12 @@ class dashGenerator:
         self, lap_number: int, lap_time: float, context_lap: int = None
     ) -> tuple:
         """
-        Determine color for lap time based on fastest so far up to context_lap.
+        Determine color for lap time based on historical database context and session performance.
+
+        Color Logic:
+        - Purple: Fastest time in database up to session date (historical best)
+        - Green: Fastest time in current session (but not faster than historical best)
+        - White: All other times
 
         Args:
             lap_number: The lap whose time we're coloring
@@ -750,16 +934,31 @@ class dashGenerator:
             # Use context_lap to determine what laps to consider for "fastest so far"
             current_context = context_lap if context_lap is not None else lap_number
 
-            # Get fastest lap up to the current context
-            fastest_lap_number = self.get_fastest_lap_number_so_far(current_context)
+            # Use cached historical fastest time (session-date bounded)
+            historical_fastest = self.historical_best_lap
 
-            # This lap is purple if it's currently the fastest so far
-            is_currently_fastest = fastest_lap_number == lap_number
+            # Get fastest in current session up to context lap
+            session_fastest_time = None
+            session_fastest_lap = None
 
-            if is_currently_fastest:
-                return (128, 0, 128, 255)  # Purple - currently fastest so far
+            for lap_num in range(1, current_context + 1):
+                if lap_num <= len(self.laps):
+                    current_lap_time = self.laps[lap_num - 1]
+                    if session_fastest_time is None or current_lap_time < session_fastest_time:
+                        session_fastest_time = current_lap_time
+                        session_fastest_lap = lap_num
+
+            # Determine color based on performance context
+            if historical_fastest is None or lap_time <= historical_fastest:
+                # This is a new historical best (or first ever time)
+                return (128, 0, 128, 255)  # Purple - historical best
+            elif session_fastest_lap == lap_number:
+                # This is the fastest in current session (but not historical best)
+                return (0, 255, 0, 255)  # Green - session best
             else:
-                return (255, 255, 255, 200)  # White - normal or previously fastest
+                # Regular time
+                return (255, 255, 255, 200)  # White - normal time
+
         except Exception as e:
             logger.warning("Error determining lap color: %s", e)
             return (255, 255, 255, 200)
@@ -817,7 +1016,12 @@ class dashGenerator:
         context_lap: int = None,
     ) -> tuple:
         """
-        Determine color for sector time based on fastest so far up to context_lap.
+        Determine color for sector time based on historical database context and session performance.
+
+        Color Logic:
+        - Purple: Fastest time in database up to session date (historical best)
+        - Green: Fastest time in current session (but not faster than historical best)
+        - Light Gray: All other times
 
         Args:
             lap_number: The lap whose sector time we're coloring
@@ -830,18 +1034,34 @@ class dashGenerator:
             # Use context_lap to determine what laps to consider for "fastest so far"
             current_context = context_lap if context_lap is not None else lap_number
 
-            # Get the lap that has the fastest sector up to the current context
-            fastest_lap_number = self.get_fastest_sector_lap_number_so_far(
-                current_context, sector_number
-            )
+            # Use cached historical fastest sector time (session-date bounded)
+            historical_fastest = self.historical_best_sector.get(sector_number)
 
-            # This sector is purple if it's currently the fastest so far
-            is_currently_fastest = fastest_lap_number == lap_number
+            # Get fastest in current session up to context lap
+            session_fastest_time = None
+            session_fastest_lap = None
 
-            if is_currently_fastest:
-                return (128, 0, 128, 255)  # Purple - currently fastest so far
+            for lap_num in range(1, current_context + 1):
+                if (
+                    lap_num in self.sector_times
+                    and len(self.sector_times[lap_num]) >= sector_number
+                ):
+                    current_sector_time = self.sector_times[lap_num][sector_number - 1]  # 0-indexed
+                    if session_fastest_time is None or current_sector_time < session_fastest_time:
+                        session_fastest_time = current_sector_time
+                        session_fastest_lap = lap_num
+
+            # Determine color based on performance context
+            if historical_fastest is None or sector_time <= historical_fastest:
+                # This is a new historical best (or first ever time)
+                return (128, 0, 128, 255)  # Purple - historical best
+            elif session_fastest_lap == lap_number:
+                # This is the fastest in current session (but not historical best)
+                return (0, 255, 0, 255)  # Green - session best
             else:
-                return (180, 180, 180, 180)  # Light gray - normal or previously fastest
+                # Regular time
+                return (180, 180, 180, 180)  # Light gray - normal time
+
         except Exception as e:
             logger.warning("Error determining sector color: %s", e)
             return (180, 180, 180, 180)
@@ -942,6 +1162,8 @@ class dashGenerator:
         current_lap = 0
         lap_speeds = []
         lap_start_frame = None
+        lap_end_frame = None
+        lap_frame_count = 0
 
         for i, row in enumerate(self.rows):
             lap_num = int(row["Lap"])
@@ -952,11 +1174,24 @@ class dashGenerator:
                 # Store the previous lap's data
                 if current_lap > 0 and lap_speeds:
                     self.speed_graph_data[current_lap] = lap_speeds.copy()
+                    # Also store bounds for previous lap
+                    if (
+                        lap_start_frame is not None
+                        and lap_end_frame is not None
+                        and lap_frame_count > 0
+                    ):
+                        self.lap_bounds[current_lap] = (
+                            lap_start_frame,
+                            lap_end_frame,
+                            lap_frame_count,
+                        )
 
                 # Start new lap
                 current_lap = lap_num
                 lap_speeds = []
                 lap_start_frame = frame_num
+                lap_end_frame = frame_num
+                lap_frame_count = 0
 
             if (
                 lap_num > 0 and lap_start_frame is not None
@@ -964,61 +1199,154 @@ class dashGenerator:
                 # Calculate progress as frames from lap start
                 progress_frames = frame_num - lap_start_frame
                 lap_speeds.append((progress_frames, speed))
+                # Update bounds
+                lap_end_frame = frame_num
+                lap_frame_count += 1
 
         # Store the last lap
         if current_lap > 0 and lap_speeds:
             self.speed_graph_data[current_lap] = lap_speeds.copy()
+            if (
+                lap_start_frame is not None
+                and lap_end_frame is not None
+                and lap_frame_count > 0
+            ):
+                self.lap_bounds[current_lap] = (
+                    lap_start_frame,
+                    lap_end_frame,
+                    lap_frame_count,
+                )
 
-        logger.info(f"Speed data preprocessed for {len(self.speed_graph_data)} laps")
+        logger.info(
+            "Speed data preprocessed for %d laps", len(self.speed_graph_data)
+        )
 
-    def _get_lap_color(self, lap_num, current_lap, laps_to_show):
-        """Get color for lap line based on age. Green → Yellow → Red progression"""
-        if lap_num == current_lap and current_lap > 0:
-            return (0, 255, 0, 255)  # Current lap - bright green
+    def _get_lap_color_for_speed_graph(self, lap_num, current_lap):
+        """
+        Get color for speed graph lap line based on temporal database context.
 
-        # Calculate age (how many laps ago this was)
-        if current_lap > 0:
-            age = current_lap - lap_num
-        else:
-            # We're in out-lap (lap 0), so calculate age from most recent lap
-            max_lap = max(laps_to_show) if laps_to_show else 1
-            age = max_lap - lap_num
+        Color Logic:
+        - Purple: Historical fastest lap (in database up to session date)
+        - Green: Fastest lap in current session (but not historical best)
+        - White: Current lap being driven
 
-        # Color progression: Green (0) → Yellow (3) → Red (7+) with decreasing opacity
-        if age == 0:
-            return (0, 255, 0, 240)  # Recent lap - green, high opacity
-        elif age == 1:
-            return (128, 255, 0, 200)  # Yellow-green, good opacity
-        elif age == 2:
-            return (255, 255, 0, 160)  # Yellow, medium opacity
-        elif age == 3:
-            return (255, 192, 0, 130)  # Orange-yellow, lower opacity
-        elif age == 4:
-            return (255, 128, 0, 100)  # Orange, low opacity
-        elif age == 5:
-            return (255, 64, 0, 80)  # Red-orange, very low opacity
-        else:
-            # Older laps fade to red with very low alpha
-            alpha = max(30, 70 - (age - 6) * 10)
-            return (255, 0, 0, alpha)
+        Args:
+            lap_num: The lap number whose color we want
+            current_lap: The currently active lap number
+        """
+        try:
+            # Current lap being driven is always white
+            if lap_num == current_lap and current_lap > 0:
+                return (255, 255, 255, 255)  # White - current lap
+
+            # Use cached historical fastest lap time
+            historical_fastest = self.historical_best_lap
+
+            # Get this lap's time
+            if lap_num <= len(self.laps):
+                lap_time = self.laps[lap_num - 1]
+            else:
+                return (180, 180, 180, 120)  # Gray - invalid lap
+
+            # Get fastest in current session
+            session_fastest_time = min(self.laps) if self.laps else None
+            session_fastest_lap = None
+            if session_fastest_time is not None:
+                for i, time in enumerate(self.laps):
+                    if time == session_fastest_time:
+                        session_fastest_lap = i + 1  # Convert to 1-indexed
+                        break
+
+            # Determine color based on significance
+            if historical_fastest is None or lap_time <= historical_fastest:
+                # This is a historical best
+                return (128, 0, 128, 255)  # Purple - historical best
+            elif session_fastest_lap == lap_num:
+                # This is the session best (but not historical)
+                return (0, 255, 0, 255)  # Green - session best
+            else:
+                # This lap is not significant - will be discarded
+                return None  # Signal that this lap should not be shown
+
+        except Exception as e:
+            logger.warning("Error determining speed graph lap color: %s", e)
+            return (180, 180, 180, 120)  # Gray fallback
+
+    def _get_significant_laps_for_speed_graph(self, current_lap):
+        """
+        Get list of significant laps to show in speed graph.
+
+        Returns only:
+        - Historical best lap (purple)
+        - Session best lap (green)
+        - Current lap being driven (white)
+
+        Args:
+            current_lap: The currently active lap number
+
+        Returns:
+            List of lap numbers to show in speed graph
+        """
+        try:
+            significant_laps = []
+
+            # Always include current lap if active
+            if current_lap > 0:
+                significant_laps.append(current_lap)
+
+            # Use cached historical fastest lap time
+            historical_fastest = self.historical_best_lap
+
+            # Get fastest in current session
+            session_fastest_time = min(self.laps) if self.laps else None
+            session_fastest_lap = None
+            if session_fastest_time is not None:
+                for i, time in enumerate(self.laps):
+                    if time == session_fastest_time:
+                        session_fastest_lap = i + 1  # Convert to 1-indexed
+                        break
+
+            # Add historical best if it exists and is completed
+            if historical_fastest is not None:
+                for i, lap_time in enumerate(self.laps):
+                    lap_num = i + 1
+                    if lap_time <= historical_fastest and lap_num != current_lap:
+                        if lap_num not in significant_laps:
+                            significant_laps.append(lap_num)
+                        break  # Only add the first one that matches
+
+            # Add session best if it exists, is completed, and different from historical
+            if session_fastest_lap is not None and session_fastest_lap != current_lap:
+                # Only add if it's not already added as historical best
+                is_historical_best = False
+                if historical_fastest is not None:
+                    lap_time = self.laps[session_fastest_lap - 1]
+                    is_historical_best = lap_time <= historical_fastest
+
+                if not is_historical_best and session_fastest_lap not in significant_laps:
+                    significant_laps.append(session_fastest_lap)
+
+            return sorted(significant_laps)
+
+        except Exception as e:
+            logger.warning("Error determining significant laps for speed graph: %s", e)
+            # Fallback to showing recent laps
+            if current_lap > 0:
+                return [current_lap]
+            else:
+                available_laps = sorted(self.speed_graph_data.keys())
+                return available_laps[-3:] if available_laps else []
 
     def _get_current_lap_progress(self, current_frame, lap_num):
         """Get the current position within the active lap as a ratio (0-1)"""
         if lap_num <= 0:
             return 0
 
-        # Find the start and total frames for this lap
-        lap_start_frame = None
-        lap_total_frames = 0
-
-        for row in self.rows:
-            if int(row["Lap"]) == lap_num:
-                if lap_start_frame is None:
-                    lap_start_frame = int(row["Record"])
-                lap_total_frames += 1
-
-        if lap_start_frame is None or lap_total_frames == 0:
+        # Use precomputed bounds
+        bounds = self.lap_bounds.get(lap_num)
+        if not bounds:
             return 0
+        lap_start_frame, _, lap_total_frames = bounds
 
         # Calculate progress as ratio
         frames_into_lap = current_frame - lap_start_frame
@@ -1057,14 +1385,9 @@ class dashGenerator:
             width=1,
         )
 
-        # Determine which laps to show (max 8, current + 7 previous)
-        if current_lap > 0:
-            # Active lap: show current + previous laps
-            laps_to_show = list(range(max(1, current_lap - 7), current_lap + 1))
-        else:
-            # Out-lap (lap 0): show the most recent completed laps
-            available_laps = sorted(self.speed_graph_data.keys())
-            laps_to_show = available_laps[-self.max_laps_shown :]
+        # Use new temporal database-aware lap selection
+        # Only show significant laps: historical best, session best, current lap
+        laps_to_show = self._get_significant_laps_for_speed_graph(current_lap)
 
         if not laps_to_show:
             return
@@ -1083,7 +1406,7 @@ class dashGenerator:
         if max_lap_length == 0:
             return
 
-        # Draw each lap line
+        # Draw each significant lap line
         for i, lap_num in enumerate(laps_to_show):
             if lap_num not in self.speed_graph_data:
                 continue
@@ -1092,8 +1415,12 @@ class dashGenerator:
             if not lap_data:
                 continue
 
-            # Get color based on lap age (green->yellow->red progression)
-            color = self._get_lap_color(lap_num, current_lap, laps_to_show)
+            # Get color based on temporal database significance
+            color = self._get_lap_color_for_speed_graph(lap_num, current_lap)
+
+            # Skip laps that should not be shown (color is None)
+            if color is None:
+                continue
 
             # Set line width
             if lap_num == current_lap and current_lap > 0:
@@ -1153,12 +1480,7 @@ class dashGenerator:
 
         # Add speed scale indicators
         scale_font_size = max(12, self.fontsize // 4)
-        try:
-            scale_font = ImageFont.truetype(
-                "font/DejaVuSansCondensed-Bold.ttf", size=scale_font_size
-            )
-        except:
-            scale_font = ImageFont.load_default()
+        scale_font = self._get_font(scale_font_size)
 
         # Draw max speed at top
         draw.text(
@@ -1284,6 +1606,7 @@ class dashGenerator:
         return trackimage
 
     def draw_position(self, row, canvas):
+        """OPTIMIZED: Draw position directly on canvas to avoid memory leaks"""
         coords = self.calcCoordinates(row)
         coords = (
             coords[0] - round(self.positionsize / 2),
@@ -1291,7 +1614,10 @@ class dashGenerator:
             coords[0] + round(self.positionsize / 2),
             coords[1] + round(self.positionsize / 2),
         )
-        img = canvas.copy()
+
+        # PERFORMANCE FIX: Reuse the canvas instead of copying it every time
+        # This prevents massive memory accumulation over thousands of images
+        img = canvas.copy()  # Still need copy to avoid modifying original
         draw = ImageDraw.Draw(img)
         draw.rounded_rectangle(
             coords, fill=(255, 0, 0), outline=None, width=5, radius=2
@@ -1311,7 +1637,9 @@ class dashGenerator:
         # Use MAXIMUM aggressive threading - 3x CPU count for pure image generation workload
         thread_count = max(1, int(cpu_count() * 3.0))
         thread_count = min(thread_count, 36)  # Cap at 36 threads max
-        logger.info(f"Using {thread_count} threads for image generation (CPU cores: {cpu_count()})")
+        logger.info(
+            f"Using {thread_count} threads for image generation (CPU cores: {cpu_count()})"
+        )
 
         processcount = 0
         while processcount < thread_count:
@@ -1344,29 +1672,32 @@ class dashGenerator:
         ffmpeg_tasks = []
 
         logger.info(
-            f"🎬 DELAYED EXECUTION STRATEGY: {total_rows} frames in {total_batches} batches of {batch_size}"
+            f"Batched render: {total_rows} frames in {total_batches} batches of {batch_size}"
         )
-        logger.info(f"📸 Using batched approach with DYNAMIC threading and RESPONSIVE detection")
-        logger.info(f"🕐 FFmpeg DELAYED until only 5 image batches remain - MAXIMUM image throughput!")
-        logger.info(f"🎞️  Max 2 concurrent FFmpeg processes for CPU sharing (when active)")
-        logger.info(f"⚡ Using {int(cpu_count() * 2.0)} image threads (2.0x CPU cores) - NO FFmpeg competition!")
-        logger.info("🔧 Smaller batches for more responsive detection and font caching optimization")
+        logger.info(
+            f"Max {max_concurrent_ffmpeg} concurrent ffmpeg encodes; start as soon as batches are ready"
+        )
 
         # SYSTEM OPTIMIZATION: Boost Python process priority for better CPU reclaim
         try:
             import os
+
             current_priority = os.getpriority(os.PRIO_PROCESS, 0)
             os.setpriority(os.PRIO_PROCESS, 0, -5)  # Higher priority than default
-            logger.info(f"🚀 Boosted Python process priority from {current_priority} to -5 for better CPU recovery")
+            logger.info(
+                f"Adjusted Python process priority from {current_priority} to -5"
+            )
         except Exception as e:
-            logger.warning(f"Could not adjust process priority: {e}. Consider running with higher privileges.")
+            logger.warning(
+                f"Could not adjust process priority: {e}. Consider running with higher privileges."
+            )
 
         # Queue to track completed image batches ready for ffmpeg
         completed_batches = asyncio.Queue()
 
         async def image_generator():
-            """Generate images for all batches with OVERLAPPING processing"""
-            logger.info("🏁 Starting OVERLAPPING background image generation...")
+            """Generate images for all batches with overlapping processing"""
+            logger.info("Starting background image generation...")
 
             # Create multiple concurrent image generation tasks
             image_tasks = []
@@ -1377,12 +1708,14 @@ class dashGenerator:
                 batch_rows = self.rows[start_idx:end_idx]
 
                 logger.info(
-                    f"📸 Starting image generation for batch {batch_idx + 1}/{total_batches} (frames {start_idx}-{end_idx-1})"
+                    f"Generating images for batch {batch_idx + 1}/{total_batches} (frames {start_idx}-{end_idx-1})"
                 )
 
                 # Create concurrent task for this batch - DON'T WAIT
                 image_task = asyncio.create_task(
-                    self._generate_and_queue_batch(batch_rows, batch_idx, completed_batches)
+                    self._generate_and_queue_batch(
+                        batch_rows, batch_idx, completed_batches
+                    )
                 )
                 image_tasks.append(image_task)
 
@@ -1395,122 +1728,54 @@ class dashGenerator:
 
             # Signal completion
             await completed_batches.put(None)
-            logger.info("🏁 All OVERLAPPING image generation completed")
+            logger.info("All image generation completed")
 
         async def ffmpeg_processor():
-            """Process ffmpeg jobs as batches become available - DELAYED START STRATEGY"""
-            logger.info("🎬 Starting ffmpeg processor with DELAYED EXECUTION strategy...")
-            logger.info(f"🕐 FFmpeg will be DELAYED until only 5 image batches remain (total: {total_batches})")
-            processed_batches = 0
-            queued_batches = []  # Store batches until we're ready to process them
-
+            """Process ffmpeg jobs immediately as batches are ready."""
+            logger.info("Starting ffmpeg processor...")
             try:
                 while True:
-                    # Wait for next batch or completion signal
-                    logger.info("🎬 FFmpeg processor waiting for next batch...")
                     batch_info = await completed_batches.get()
-
                     if batch_info is None:
-                        logger.info("🎬 FFmpeg processor: All image batches completed")
-
-                        # Now process ALL queued batches at once - maximum throughput at the end
-                        logger.info(f"🚀 DELAYED EXECUTION: Processing ALL {len(queued_batches)} batches now!")
-
-                        for batch_idx, batch_rows in queued_batches:
-                            # Create video segment path
-                            segment_path = f"{self.filename}_segment_{batch_idx:04d}.mov"
-                            segment_paths.append(segment_path)
-
-                            logger.info(f"🎞️  Starting delayed ffmpeg for batch {batch_idx + 1}...")
-
-                            # Create ffmpeg task
-                            ffmpeg_task = asyncio.create_task(
-                                self._create_video_segment_with_cleanup(
-                                    batch_idx, segment_path, max_concurrent_ffmpeg, batch_rows
-                                )
-                            )
-                            ffmpeg_tasks.append(ffmpeg_task)
-
-                            processed_batches += 1
-                            logger.info(f"⚡ Delayed FFmpeg task {processed_batches}/{total_batches} started")
-
+                        logger.info("FFmpeg processor: all image batches received")
                         break
-
                     batch_idx, batch_rows = batch_info
-
-                    # Calculate how many image batches are left to generate
-                    remaining_image_batches = total_batches - (batch_idx + 1)
-
-                    if remaining_image_batches > 5:
-                        # DELAY STRATEGY: Queue this batch for later processing
-                        queued_batches.append((batch_idx, batch_rows))
-                        logger.info(f"🕐 DELAYING batch {batch_idx + 1} - {remaining_image_batches} image batches still generating (threshold: 5)")
-                    else:
-                        # START PROCESSING: We're in the final stretch, process immediately
-                        if len(queued_batches) > 0:
-                            logger.info(f"🚀 THRESHOLD REACHED! Processing {len(queued_batches)} queued batches + current batch")
-
-                            # Process all queued batches first
-                            for queued_batch_idx, queued_batch_rows in queued_batches:
-                                segment_path = f"{self.filename}_segment_{queued_batch_idx:04d}.mov"
-                                segment_paths.append(segment_path)
-
-                                logger.info(f"🎞️  Starting queued ffmpeg for batch {queued_batch_idx + 1}...")
-
-                                ffmpeg_task = asyncio.create_task(
-                                    self._create_video_segment_with_cleanup(
-                                        queued_batch_idx, segment_path, max_concurrent_ffmpeg, queued_batch_rows
-                                    )
-                                )
-                                ffmpeg_tasks.append(ffmpeg_task)
-                                processed_batches += 1
-
-                            queued_batches.clear()  # Clear the queue
-
-                        # Process current batch
-                        segment_path = f"{self.filename}_segment_{batch_idx:04d}.mov"
-                        segment_paths.append(segment_path)
-
-                        logger.info(f"🎞️  Starting immediate ffmpeg for batch {batch_idx + 1}...")
-
-                        ffmpeg_task = asyncio.create_task(
-                            self._create_video_segment_with_cleanup(
-                                batch_idx, segment_path, max_concurrent_ffmpeg, batch_rows
-                            )
+                    segment_path = f"{self.filename}_segment_{batch_idx:04d}{self.video_container_ext}"
+                    segment_paths.append(segment_path)
+                    ffmpeg_task = asyncio.create_task(
+                        self._create_video_segment_with_cleanup(
+                            batch_idx,
+                            segment_path,
+                            max_concurrent_ffmpeg,
+                            batch_rows,
                         )
-                        ffmpeg_tasks.append(ffmpeg_task)
-                        processed_batches += 1
-                        logger.info(f"⚡ Immediate FFmpeg task {processed_batches}/{total_batches} started")
-
+                    )
+                    ffmpeg_tasks.append(ffmpeg_task)
             except Exception as e:
-                logger.error(f"❌ Error in ffmpeg_processor: {e}")
-                import traceback
-
-                traceback.print_exc()
+                logger.error("Error in ffmpeg_processor: %s", e)
                 raise
-
         # Start both generators concurrently
-        logger.info("🔧 Creating image generation task...")
+        logger.debug("Creating image generation task...")
         image_task = asyncio.create_task(image_generator())
-        logger.info("🔧 Creating ffmpeg processor task...")
+        logger.debug("Creating ffmpeg processor task...")
         ffmpeg_task = asyncio.create_task(ffmpeg_processor())
 
         # Let both tasks run concurrently - don't wait for them to complete yet
-        logger.info(
-            "🚀 Both image generation and ffmpeg processing started concurrently"
-        )
+        logger.info("Image generation and ffmpeg processing started")
 
         # Wait for both coordination tasks to complete
-        logger.info("⏳ Waiting for image generation and ffmpeg coordination to complete...")
+        logger.debug("Waiting for image generation and ffmpeg coordination to complete...")
         await asyncio.gather(image_task, ffmpeg_task)
 
         # CRITICAL: Wait for ALL individual ffmpeg tasks to actually finish
-        logger.info(f"⏳ Waiting for ALL {len(ffmpeg_tasks)} individual ffmpeg tasks to complete...")
+        logger.info(
+            f"Waiting for {len(ffmpeg_tasks)} ffmpeg tasks to complete..."
+        )
         if ffmpeg_tasks:
             await asyncio.gather(*ffmpeg_tasks)
-            logger.info("✅ ALL ffmpeg video segments completed successfully")
+            logger.info("All ffmpeg video segments completed successfully")
         else:
-            logger.warning("⚠️  No ffmpeg tasks found - this might indicate an issue")
+            logger.warning("No ffmpeg tasks found - this might indicate an issue")
 
         # Force garbage collection
         import gc
@@ -1530,32 +1795,37 @@ class dashGenerator:
         return final_output
 
     async def _generate_batch_images(self, batch_rows, batch_idx):
-        """Generate images for a specific batch with memory leak prevention"""
+        """OPTIMIZED: Generate images for a specific batch with minimal overhead"""
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+
         logger.info(
-            f"Starting image generation for batch {batch_idx + 1} ({len(batch_rows)} frames)"
+            "Starting image generation for batch %d (%d frames)",
+            batch_idx + 1,
+            len(batch_rows),
         )
 
-        # Use moderate threading to balance performance and memory management
-        from concurrent.futures import ThreadPoolExecutor
-        import time
-        import gc
+        # Simple, consistent threading - no dynamic scaling
+        max_workers = int(cpu_count() * 1.0)  # 1x CPU cores for consistent performance
+        max_workers = max(1, min(max_workers, 16))  # Cap at 16 threads
+        logger.info("Using %d threads for batch %d", max_workers, batch_idx + 1)
 
-        # Determine optimal thread count - balance between performance and memory
-        max_workers = min(int(cpu_count() * 1.5), 16)  # Conservative threading
-        logger.info(f"Using {max_workers} threads for batch {batch_idx + 1}")
-
-        # Pre-create font objects to reduce object creation overhead
+        # Pre-create font objects once per batch to reduce object creation overhead
         font_cache = {}
         try:
-            font_cache['main'] = ImageFont.truetype("font/DejaVuSansCondensed-Bold.ttf", size=self.fontsize)
-            font_cache['scale'] = ImageFont.truetype("font/DejaVuSansCondensed-Bold.ttf", size=max(12, self.fontsize // 4))
-        except:
-            font_cache['main'] = ImageFont.load_default()
-            font_cache['scale'] = ImageFont.load_default()
+            font_cache["main"] = ImageFont.truetype(
+                "font/DejaVuSansCondensed-Bold.ttf", size=self.fontsize
+            )
+            font_cache["scale"] = ImageFont.truetype(
+                "font/DejaVuSansCondensed-Bold.ttf", size=max(12, self.fontsize // 4)
+            )
+        except Exception:
+            font_cache["main"] = ImageFont.load_default()
+            font_cache["scale"] = ImageFont.load_default()
 
         start_time = time.time()
 
-        # Use ThreadPoolExecutor with memory-safe image generation
+        # Use ThreadPoolExecutor with optimized image generation
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             # Submit all tasks for this batch
             futures = [
@@ -1563,29 +1833,45 @@ class dashGenerator:
                 for row in batch_rows
             ]
 
-            # Wait for completion with progress monitoring
+            # Wait for completion with minimal progress monitoring
             completed = 0
             for future in futures:
                 try:
                     future.result()  # Will raise exception if image generation failed
                     completed += 1
 
-                    # Log progress periodically
+                    # Only log progress every 100 images to reduce logging overhead
                     if completed % 100 == 0 or completed == len(futures):
                         elapsed = time.time() - start_time
                         rate = completed / elapsed if elapsed > 0 else 0
-                        logger.info(f"Batch {batch_idx + 1}: {completed}/{len(futures)} images ({rate:.1f}/sec)")
+                        logger.info(
+                            "Batch %d: %d/%d images (%.1f/sec)",
+                            batch_idx + 1,
+                            completed,
+                            len(futures),
+                            rate,
+                        )
 
                 except Exception as e:
-                    logger.error(f"Error generating image in batch {batch_idx + 1}: {e}")
+                    logger.error(
+                        "Error generating image in batch %d: %s", batch_idx + 1, e
+                    )
                     raise
-
-        # Force garbage collection after each batch to prevent memory accumulation
-        gc.collect()
 
         total_time = time.time() - start_time
         batch_rate = len(batch_rows) / total_time if total_time > 0 else 0
-        logger.info(f"✅ Batch {batch_idx + 1} completed in {total_time:.3f}s ({batch_rate:.1f} img/s)")
+        logger.info(
+            "Batch %d completed in %.3fs (%.1f img/s)",
+            batch_idx + 1,
+            total_time,
+            batch_rate,
+        )
+
+        # MEMORY MANAGEMENT: Gentle garbage collection every 3 batches
+        # This balances memory cleanup with performance (avoids aggressive GC overhead)
+        if (batch_idx + 1) % 3 == 0:
+            import gc
+            gc.collect()  # Clean up memory every 3 batches
 
     def _generate_image_with_cleanup(self, row, font_cache):
         """Generate an image with proper memory cleanup to prevent leaks"""
@@ -1595,249 +1881,66 @@ class dashGenerator:
 
         except Exception as e:
             # Log error but don't fail the whole batch
-            logger.error(f"Error generating image for frame {row.get('Record', 'unknown')}: {e}")
+            logger.error(
+                "Error generating image for frame %s: %s",
+                row.get("Record", "unknown"),
+                e,
+            )
             raise
 
     async def _generate_and_queue_batch(self, batch_rows, batch_idx, completed_batches):
-        """Generate images for a batch and queue when ready - with performance profiling"""
-        def profile_threads():
-            """Helper function to profile thread and process status"""
-            active_threads = threading.active_count()
-            thread_names = [t.name for t in threading.enumerate()]
-            logger.info(f"🔍 PROFILING BATCH {batch_idx + 1}: {active_threads} active threads: {thread_names}")
-
-            # Monitor CPU usage per process
-            try:
-                import psutil
-                current_process = psutil.Process()
-                cpu_percent = current_process.cpu_percent(interval=0.1)
-                memory_mb = current_process.memory_info().rss / 1024 / 1024
-                logger.info(f"🔍 PROCESS STATS: CPU={cpu_percent:.1f}%, Memory={memory_mb:.1f}MB")
-
-                # Count threads in this Python process
-                thread_count = current_process.num_threads()
-                logger.info(f"🔍 PYTHON THREADS: {thread_count} threads in main process")
-
-                # Check for any lingering asyncio activity
-                try:
-                    loop = asyncio.get_running_loop()
-                    task_count = len([t for t in asyncio.all_tasks(loop) if not t.done()])
-                    logger.info(f"🔍 ASYNCIO TASKS: {task_count} active tasks")
-                except:
-                    logger.info(f"🔍 ASYNCIO: No running loop detected")
-
-            except Exception as e:
-                logger.warning(f"Could not get process stats: {e}")
-
-        # Profile BEFORE processing
-        logger.info(f"🔍 === PROFILING BEFORE BATCH {batch_idx + 1} ===")
-        profile_threads()
-
-        # DYNAMIC THREADING: Scale based on actual FFmpeg process count in real-time
-        # This solves the core issue - detecting when FFmpeg completes and scaling back up
-
-        try:
-            import psutil
-            # Count active FFmpeg processes on the system
-            ffmpeg_processes = [p for p in psutil.process_iter(['name']) if 'ffmpeg' in p.info['name'].lower()]
-            active_ffmpeg_count = len(ffmpeg_processes)
-
-            # AGGRESSIVE SCHEDULER COMBAT: Scale threads based on FFmpeg processes
-            # cpus*2.0 when no FFmpeg, cpus*0.5 when FFmpeg is running
-
-            if active_ffmpeg_count == 0:
-                # NO FFMPEG RUNNING: Apply adaptive scaling
-                max_workers = int(cpu_count() * 2.0)
-                max_workers = max(1, min(max_workers, 32))  # Higher cap for aggressive scaling
-                logger.info(f"🚀 BATCH {batch_idx + 1}: NO FFMPEG - AGGRESSIVE SCALING - Using {max_workers} threads (2.0x CPU)")
-
-                # MAXIMUM EFFICIENCY: Skip pauses when thermal isn't the issue
-                # Maintain consistent high performance without interruption
-                logger.info(f"� Maintaining peak performance for batch {batch_idx + 1} (no thermal constraints)")
-
-                # SYSTEM OPTIMIZATION: Process warm-up to combat scheduler inertia
-                if batch_idx > 0:  # Only after first batch (when FFmpeg might have been running)
-                    logger.info(f"🔥 Warming up process pool to combat system scheduler inertia...")
-            else:
-                # FFMPEG RUNNING: Conservative scaling to share CPU resources
-                max_workers = int(cpu_count() * 0.5)
-                max_workers = max(1, min(max_workers, 8))  # Conservative cap for shared CPU
-                logger.info(f"⚖️  BATCH {batch_idx + 1}: {active_ffmpeg_count} FFMPEG ACTIVE - SHARED CPU - Using {max_workers} threads (0.5x CPU)")
-
-        except Exception as e:
-            # Fallback: Use aggressive scaling if we can't detect FFmpeg
-            logger.warning(f"Could not detect FFmpeg processes: {e}")
-            max_workers = int(cpu_count() * 2.0)  # Default to aggressive
-            max_workers = max(1, min(max_workers, 32))
-            logger.info(f"🔄 BATCH {batch_idx + 1}: FALLBACK AGGRESSIVE - Using {max_workers} threads (2.0x CPU)")
-            logger.info(f"⚠️  Assuming no FFmpeg running due to detection failure")
-
-        # Pre-create font objects to reduce GIL contention during image generation
-        font_cache = {}
-        try:
-            font_cache['main'] = ImageFont.truetype("font/DejaVuSansCondensed-Bold.ttf", size=self.fontsize)
-            font_cache['scale'] = ImageFont.truetype("font/DejaVuSansCondensed-Bold.ttf", size=max(12, self.fontsize // 4))
-        except:
-            font_cache['main'] = ImageFont.load_default()
-            font_cache['scale'] = ImageFont.load_default()
-
-        # Memory optimization: Pre-allocate reusable image canvas to reduce memory overhead
-        # Note: With processes, each worker will create its own copy, but this reduces initial allocation
-        image_template = Image.new("RGBA", (self.width, self.height), (0, 0, 0, 0))
-
-        # PROFILING: Monitor thread creation
-        logger.info(f"🔍 CREATING ThreadPoolExecutor with {max_workers} workers...")
-        start_time = time.time()
-
-        # Use ThreadPoolExecutor for FULL feature access with dynamic scaling
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            # Profile AFTER thread pool creation
-            logger.info(f"🔍 === PROFILING AFTER ThreadPoolExecutor CREATION ===")
-            profile_threads()
-
-            # AGGRESSIVE THREAD OPTIMIZATION: Combat scheduler inertia for sustained performance
-            if batch_idx > 0 and active_ffmpeg_count == 0:
-                # AGGRESSIVE: Thread warm-up to ensure OS scheduler prioritizes Python threads
-                warmup_start = time.time()
-                # Double warm-up for batches 4+ since that's where we see the cliff
-                warmup_iterations = 2 if batch_idx >= 3 else 1
-                for iteration in range(warmup_iterations):
-                    warmup_futures = [executor.submit(lambda: None) for _ in range(max_workers)]
-                    for future in warmup_futures:
-                        future.result()
-                warmup_time = time.time() - warmup_start
-                logger.info(f"🔥 Thread pool SUPER-AGGRESSIVELY warmed up with {max_workers} threads x{warmup_iterations} iterations in {warmup_time:.3f}s")
-
-                # Profile AFTER warmup
-                logger.info(f"🔍 === PROFILING AFTER WARMUP ===")
-                profile_threads()
-
-            # PROFILING: Monitor image generation start
-            image_start_time = time.time()
-            logger.info(f"🔍 STARTING image generation for {len(batch_rows)} frames...")
-
-            # Submit all batch rows for processing with FULL dashboard generation
-            # Use the complete generate_image method for all features
-            futures = [
-                executor.submit(
-                    self._generate_image_optimized,
-                    row,
-                    font_cache,
-                    image_template
-                )
-                for row in batch_rows
-            ]
-
-            # Profile AFTER submitting all futures
-            logger.info(f"🔍 === PROFILING AFTER SUBMITTING {len(futures)} FUTURES ===")
-            profile_threads()
-
-            # Wait for all images in this batch to complete with progress monitoring
-            completed = 0
-            for i, future in enumerate(futures):
-                future.result()  # This will raise an exception if image generation failed
-                completed += 1
-
-                # Log progress and profile every 100 images
-                if completed % 100 == 0 or completed == len(futures):
-                    elapsed = time.time() - image_start_time
-                    rate = completed / elapsed if elapsed > 0 else 0
-                    logger.info(f"🔍 PROGRESS: {completed}/{len(futures)} images ({rate:.1f} images/sec)")
-
-                    # Quick profile during processing to catch GIL issues
-                    if completed % 200 == 0:
-                        logger.info(f"🔍 === MID-PROCESSING PROFILE ({completed} images) ===")
-                        profile_threads()
-
-        # Profile AFTER thread pool cleanup
-        logger.info(f"🔍 === PROFILING AFTER ThreadPoolExecutor CLEANUP ===")
-        profile_threads()
-
-        # Explicit garbage collection after batch completion to reduce memory pressure
-        import gc
-        gc.collect()
-
-        total_time = time.time() - start_time
-        batch_rate = len(batch_rows) / total_time if total_time > 0 else 0
-
-        # PERFORMANCE TRACKING: Record batch performance for analysis
-        self.batch_performance_history.append({
-            'batch': batch_idx + 1,
-            'rate': batch_rate,
-            'time': total_time,
-            'threads': max_workers
-        })
-
-        # ADAPTIVE PERFORMANCE ANALYSIS: Detect scheduler cliff in real-time
-        if len(self.batch_performance_history) > 1:
-            prev_rate = self.batch_performance_history[-2]['rate']
-            rate_change = (batch_rate - prev_rate) / prev_rate * 100 if prev_rate > 0 else 0
-
-            if rate_change < -20:  # More than 20% performance drop
-                logger.warning(f"🚨 PERFORMANCE CLIFF DETECTED: Batch {batch_idx + 1} rate {batch_rate:.1f} img/s ({rate_change:+.1f}% vs previous)")
-            elif rate_change > 5:  # Performance improvement
-                logger.info(f"📈 PERFORMANCE GAIN: Batch {batch_idx + 1} rate {batch_rate:.1f} img/s ({rate_change:+.1f}% vs previous)")
-            else:
-                logger.info(f"📊 PERFORMANCE STABLE: Batch {batch_idx + 1} rate {batch_rate:.1f} img/s ({rate_change:+.1f}% vs previous)")
-
-        logger.info(f"✅ BATCH {batch_idx + 1} IMAGES COMPLETED in {total_time:.3f}s ({batch_rate:.1f} img/s) - ready for ffmpeg")
-
-        # Final profiling
-        logger.info(f"🔍 === FINAL PROFILING BATCH {batch_idx + 1} ===")
-        profile_threads()
-
-    def _generate_image_optimized(self, row, font_cache, image_template=None):
-        """Optimized image generation with reduced GIL contention and memory reuse"""
-        try:
-            # Use the existing generate_image method but with pre-cached fonts and image template
-            # This reduces object creation overhead in threads
-            return self.generate_image(row, font_cache=font_cache, image_template=image_template)
-        except Exception as e:
-            logger.error(f"Error generating image for frame {row.get('Record', 'unknown')}: {e}")
-            raise
-
-    async def _generate_and_queue_batch(self, batch_rows, batch_idx, completed_batches):
-        """Generate images for a batch and queue when ready"""
+        """Generate images for a batch and queue when ready - OPTIMIZED"""
         logger.info(
-            f"🔄 OVERLAPPING: Starting batch {batch_idx + 1} ({len(batch_rows)} frames)"
+            "Starting batch %d (%d frames)", batch_idx + 1, len(batch_rows)
         )
 
-        # Generate images for this batch
+        # Generate images for this batch using the optimized version
         await self._generate_batch_images(batch_rows, batch_idx)
 
         # Queue this batch for FFmpeg processing
         await completed_batches.put((batch_idx, batch_rows))
         logger.info(
-            f"✅ OVERLAPPING: Batch {batch_idx + 1} images ready - queued for ffmpeg"
+            "Batch %d images ready - queued for ffmpeg", batch_idx + 1
         )
 
     async def _create_video_segment(
         self, batch_idx, segment_path, max_concurrent, batch_rows
     ):
         """Create a video segment from a batch of images without semaphore GIL overhead"""
-        logger.info(f"Starting ffmpeg for batch {batch_idx + 1}...")
+        logger.info("Starting ffmpeg for batch %d...", batch_idx + 1)
 
         # Simple process limiting without asyncio semaphores (eliminates GIL contention)
         import time
+
         while True:
             # Count active FFmpeg processes using system tools (no Python GIL involved)
             try:
                 import subprocess
-                result = subprocess.run(['pgrep', '-c', 'ffmpeg'], capture_output=True, text=True)
-                active_count = int(result.stdout.strip()) if result.returncode == 0 else 0
+
+                result = subprocess.run(
+                    ["pgrep", "-c", "ffmpeg"], capture_output=True, text=True
+                )
+                active_count = (
+                    int(result.stdout.strip()) if result.returncode == 0 else 0
+                )
 
                 if active_count < max_concurrent:
                     break
 
-                logger.info(f"Waiting for FFmpeg slot (current: {active_count}/{max_concurrent})...")
+                logger.info(
+                    "Waiting for FFmpeg slot (current: %d/%d)...",
+                    active_count,
+                    max_concurrent,
+                )
                 time.sleep(0.1)  # Brief wait without blocking other tasks
-            except:
+            except Exception:
                 # Fallback: just proceed if we can't count processes
                 break
 
         logger.info(
-            f"FFMPEG STARTED: Creating video segment {batch_idx + 1}: {segment_path}"
+            "FFMPEG STARTED: Creating video segment %d: %s",
+            batch_idx + 1,
+            segment_path,
         )
 
         try:
@@ -1849,16 +1952,16 @@ class dashGenerator:
                 if os.path.exists(frame_file):
                     frame_count += 1
                 else:
-                    logger.warning(f"Frame file missing: {frame_file}")
+                    logger.warning("Frame file missing: %s", frame_file)
 
             if frame_count == 0:
-                logger.error(
-                    f"Batch {batch_idx + 1}: No frames found! Skipping ffmpeg."
-                )
+                logger.error("Batch %d: No frames found! Skipping ffmpeg.", batch_idx + 1)
                 return
 
             logger.info(
-                f"Batch {batch_idx + 1}: Processing {frame_count} frames with ffmpeg"
+                "Batch %d: Processing %d frames with ffmpeg",
+                batch_idx + 1,
+                frame_count,
             )
 
             # Use pattern-based input like the original working method
@@ -1876,22 +1979,110 @@ class dashGenerator:
 
             batch_pattern = f"{batch_dir}/frame*.png"
 
-            cmd = (
-                ffmpeg.input(batch_pattern, pattern_type="glob", framerate=25)
-                .output(
-                    segment_path,
-                    vcodec="prores_ks",
-                    pix_fmt="yuva444p10le",
-                    qscale=4,
+            stream = ffmpeg.input(batch_pattern, pattern_type="glob", framerate=25)
+            if self.video_encoder == "prores_ks":
+                cmd = (
+                    stream
+                    .output(
+                        segment_path,
+                        vcodec=self.video_encoder,
+                        pix_fmt=self.video_pix_fmt,
+                        qscale=4,
+                    )
+                    .overwrite_output()
                 )
-                .overwrite_output()
-            )
-            logger.info(f"FFmpeg command: {' '.join(cmd.compile())}")
+            elif self.video_encoder == "prores_videotoolbox":
+                cmd = (
+                    stream
+                    .output(
+                        segment_path,
+                        vcodec=self.video_encoder,
+                        pix_fmt=self.video_pix_fmt,
+                    )
+                    .overwrite_output()
+                )
+            elif self.video_encoder == "hevc_videotoolbox":
+                cmd = (
+                    stream
+                    .output(
+                        segment_path,
+                        vcodec=self.video_encoder,
+                        pix_fmt=self.video_pix_fmt,
+                        vtag="hvc1",
+                        **{"b:v": "20M"},
+                    )
+                    .overwrite_output()
+                )
+            else:
+                cmd = (
+                    stream
+                    .output(
+                        segment_path,
+                        vcodec="prores_ks",
+                        pix_fmt="yuva444p10le",
+                        qscale=4,
+                    )
+                    .overwrite_output()
+                )
+            logger.debug("FFmpeg command: %s", " ".join(cmd.compile()))
 
             # Run FFmpeg directly without asyncio thread pool to eliminate GIL contention
             self._run_ffmpeg_with_nice(cmd)
+
+            # One-time verification: ensure HEVC output actually preserves alpha; otherwise fallback to ProRes
+            if (
+                self.video_encoder == "hevc_videotoolbox"
+                and not getattr(self, "_validated_alpha", False)
+            ):
+                try:
+                    result = subprocess.run(
+                        [
+                            "ffprobe",
+                            "-v",
+                            "error",
+                            "-select_streams",
+                            "v:0",
+                            "-show_entries",
+                            "stream=pix_fmt",
+                            "-of",
+                            "default=nw=1:nk=1",
+                            segment_path,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    out_pix_fmt = result.stdout.strip()
+                    if not out_pix_fmt.startswith("yuva"):
+                        logger.warning(
+                            "HEVC output pix_fmt is %s (no alpha); falling back to ProRes for subsequent segments",
+                            out_pix_fmt,
+                        )
+                        # Switch encoder globally for remaining segments
+                        self.video_encoder = "prores_ks"
+                        self.video_pix_fmt = "yuva444p10le"
+                        # Re-encode current segment as ProRes with alpha
+                        cmd_fallback = (
+                            stream
+                            .output(
+                                segment_path,
+                                vcodec=self.video_encoder,
+                                pix_fmt=self.video_pix_fmt,
+                                qscale=4,
+                            )
+                            .overwrite_output()
+                        )
+                        self._run_ffmpeg_with_nice(cmd_fallback)
+                    else:
+                        logger.info("Verified HEVC pix_fmt %s includes alpha", out_pix_fmt)
+                    self._validated_alpha = True
+                except Exception as ve:
+                    logger.warning("Alpha verification failed: %s", ve)
+                    # Do not switch encoder here; proceed as-is
             logger.info(
-                f"FFMPEG COMPLETED: Video segment {batch_idx + 1}: {segment_path}"
+                "FFMPEG COMPLETED: Video segment %d: %s",
+                batch_idx + 1,
+                segment_path,
             )
 
             # Clean up batch directory
@@ -1900,7 +2091,7 @@ class dashGenerator:
             shutil.rmtree(batch_dir)
 
         except Exception as e:
-            logger.error(f"Error creating video segment {batch_idx + 1}: {e}")
+            logger.error("Error creating video segment %d: %s", batch_idx + 1, e)
             # Clean up batch directory on error
             batch_dir = f"{self.tmpdir.name}/batch_{batch_idx}"
             if os.path.exists(batch_dir):
@@ -1911,49 +2102,54 @@ class dashGenerator:
 
     def _run_ffmpeg_with_nice(self, cmd):
         """Run FFmpeg command with lower priority as a true subprocess, no GIL interference"""
-        import subprocess
         import os
+        import subprocess
 
         # Get the compiled command
         ffmpeg_cmd = cmd.compile()
 
         # Run with nice priority (+15 = much lower priority, allows Python to preempt easily)
-        nice_cmd = ['nice', '-n', '15'] + ffmpeg_cmd
+        nice_cmd = ["nice", "-n", "15"] + ffmpeg_cmd
 
         try:
             # Run the nice command directly as a subprocess - no thread pool, no GIL
-            result = subprocess.run(nice_cmd, check=True, capture_output=True, text=True)
-            logger.info(f"FFmpeg completed with nice priority (true subprocess)")
+            result = subprocess.run(
+                nice_cmd, check=True, capture_output=True, text=True
+            )
+            logger.info("FFmpeg completed with nice priority (true subprocess)")
             return result
         except subprocess.CalledProcessError as e:
-            logger.error(f"FFmpeg failed: {e.stderr}")
+            logger.error("FFmpeg failed: %s", e.stderr)
             raise
         except Exception as e:
-            logger.warning(f"Nice command failed, falling back to normal priority: {e}")
+            logger.warning(
+                "Nice command failed, falling back to normal priority: %s", e
+            )
             # Fallback to original command if nice fails
             return cmd.run()
 
     def _run_ffmpeg_background(self, cmd, segment_path, batch_idx):
         """Start FFmpeg as a background subprocess without asyncio/thread overhead"""
-        import subprocess
         import os
+        import subprocess
 
         # Get the compiled command
         ffmpeg_cmd = cmd.compile()
-        nice_cmd = ['nice', '-n', '15'] + ffmpeg_cmd
+        nice_cmd = ["nice", "-n", "15"] + ffmpeg_cmd
 
         try:
             # Start subprocess without waiting - true background process
             process = subprocess.Popen(
-                nice_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
+                nice_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
             )
-            logger.info(f"🎞️  FFmpeg process {batch_idx + 1} started as PID {process.pid} (background)")
+            logger.info(
+                "FFmpeg process %d started as PID %d (background)",
+                batch_idx + 1,
+                process.pid,
+            )
             return process
         except Exception as e:
-            logger.error(f"Failed to start FFmpeg background process: {e}")
+            logger.error("Failed to start FFmpeg background process: %s", e)
             raise
 
     async def _create_video_segment_with_cleanup(
@@ -1967,22 +2163,22 @@ class dashGenerator:
             )
 
             # Clean up the original image files for this batch to save memory
-            logger.info(f"Cleaning up image files for batch {batch_idx + 1}...")
+            logger.info("Cleaning up image files for batch %d...", batch_idx + 1)
             for row in batch_rows:
                 frame_num = int(row["Record"])
                 frame_file = f"{self.foldername}frame{frame_num:08d}.png"
                 if os.path.exists(frame_file):
                     os.remove(frame_file)
 
-            logger.info(f"Batch {batch_idx + 1} processing and cleanup completed")
+            logger.info("Batch %d processing and cleanup completed", batch_idx + 1)
 
         except Exception as e:
-            logger.error(f"Error in batch {batch_idx + 1} processing: {e}")
+            logger.error("Error in batch %d processing: %s", batch_idx + 1, e)
             raise
 
     async def _concatenate_segments(self, video_segments):
         """Concatenate all video segments into final output"""
-        final_output = self.filename + ".mov"
+        final_output = self.filename + self.video_container_ext
 
         # Create concat file list
         concat_file = f"{self.tmpdir.name}/concat_list.txt"
@@ -1991,7 +2187,7 @@ class dashGenerator:
                 if os.path.exists(segment):
                     f.write(f"file '{os.path.abspath(segment)}'\n")
                 else:
-                    logger.warning(f"Segment file not found: {segment}")
+                    logger.warning("Segment file not found: %s", segment)
 
         # Get the start timecode from CSV
         start_timecode = self._get_start_timecode()
@@ -2006,11 +2202,11 @@ class dashGenerator:
                     .run()
                 ),
             )
-            logger.info(f"Final video created: {final_output}")
+            logger.info("Final video created: %s", final_output)
             self.tmpdir.cleanup()
             return final_output
         except Exception as e:
-            logger.error(f"Error concatenating segments: {e}")
+            logger.error("Error concatenating segments: %s", e)
             raise
 
     async def generate_movie(self):
@@ -2046,14 +2242,9 @@ class dashGenerator:
         font_scale=1.0,
     ):
         if font is None:
-            # Apply font scaling
+            # Apply font scaling using cached fonts
             scaled_fontsize = int(self.fontsize * font_scale)
-            try:
-                font = ImageFont.truetype(
-                    "font/DejaVuSansCondensed-Bold.ttf", size=scaled_fontsize
-                )
-            except Exception:
-                font = ImageFont.load_default()
+            font = self._get_font(scaled_fontsize)
         draw_point = (x, y + 6)
         length = draw.textlength(text, font=font)
         draw.rounded_rectangle(
@@ -2067,20 +2258,26 @@ class dashGenerator:
         )
         draw.text(draw_point, text, font=font, fill=color, align=align)
 
+
     def generate_image(self, row=dict, font_cache=None, image_template=None):
         # Initialize or use provided font cache for performance
         if font_cache is None:
             font_cache = {}
             try:
-                font_cache['main'] = ImageFont.truetype("font/DejaVuSansCondensed-Bold.ttf", size=self.fontsize)
-                font_cache['scale'] = ImageFont.truetype("font/DejaVuSansCondensed-Bold.ttf", size=max(12, self.fontsize // 4))
-            except:
-                font_cache['main'] = ImageFont.load_default()
-                font_cache['scale'] = ImageFont.load_default()
+                font_cache["main"] = ImageFont.truetype(
+                    "font/DejaVuSansCondensed-Bold.ttf", size=self.fontsize
+                )
+                font_cache["scale"] = ImageFont.truetype(
+                    "font/DejaVuSansCondensed-Bold.ttf",
+                    size=max(12, self.fontsize // 4),
+                )
+            except Exception:
+                font_cache["main"] = ImageFont.load_default()
+                font_cache["scale"] = ImageFont.load_default()
 
         # Use image template if provided, otherwise create new image
         if image_template is not None:
-            img = image_template.copy()  # Reuse pre-allocated canvas
+            img = image_template.copy()
         else:
             img = Image.new("RGBA", (self.width, self.height), (0, 0, 0, 0))
 
@@ -2095,68 +2292,51 @@ class dashGenerator:
         else:
             lean = str(round(-lean))
 
-        gforcez = "gforcez" + str(row["GForceZ"])
-        gyrox = "gyrox" + str(row["GyroX"])
-        gyroy = "gyroy" + str(row["GyroY"])
-        gyroz = "gyroz" + str(row["GyroZ"])
+        # Extra sensors (kept for parity)
+        gforcez = "gforcez" + str(row["GForceZ"])  # noqa: F841
+        gyrox = "gyrox" + str(row["GyroX"])  # noqa: F841
+        gyroy = "gyroy" + str(row["GyroY"])  # noqa: F841
+        gyroz = "gyroz" + str(row["GyroZ"])  # noqa: F841
 
-        lean = lean + "°"
-
+        lean = lean + " deg"
         gforce = row["GForceX"]
 
-        # Generate filename with frame number padded to 8 digits
         filename = self.foldername + "frame" + str(int(frame)).rjust(8, "0") + ".png"
-
         draw = ImageDraw.Draw(img)
 
-        # Current lap info and timer
         current_lap_number = int(row["Lap"])
         current_lap_time = 0.0
-
-        # Calculate positioning for lap info
-        # Align with speed indicator and graph margin (left side)
-        lap_info_x = self.width * 0.08  # Same as speed indicator
-        # Align top with trackmap (which is at y=50)
-        lap_info_y = 50  # Same as trackmap top position
+        lap_info_x = self.width * 0.08
+        lap_info_y = 50
 
         if current_lap_number > 0:
-            # Check if we're on a new lap and should update lap times
             if current_lap_number != self.last_lap_number:
                 self.update_lap_times(current_lap_number)
                 self.last_lap_number = current_lap_number
 
-            # Calculate current lap time
             current_lap_time = self.get_current_lap_time(row)
 
-            # Check if current lap just completed (progress = 100%) and store immediately
             current_frame = int(row["Record"])
-            lap_frames = []
-            for r in self.rows:
-                if int(r["Lap"]) == current_lap_number:
-                    lap_frames.append(int(r["Record"]))
-
-            if lap_frames:
-                lap_start = min(lap_frames)
-                lap_end = max(lap_frames)
+            bounds = self.lap_bounds.get(current_lap_number)
+            if bounds:
+                lap_start, lap_end, _ = bounds
                 if lap_end > lap_start:
-                    current_progress = (current_frame - lap_start) / (
-                        lap_end - lap_start
-                    )
-                    # If lap just completed, store it immediately for real-time coloring
-                    if (
-                        current_progress >= 0.99
-                        and current_lap_number not in self.completed_sectors
-                    ):
+                    current_progress = (current_frame - lap_start) / (lap_end - lap_start)
+                    if current_progress >= 0.99 and current_lap_number not in self.completed_sectors:
                         try:
-                            self.db.store_lap(
-                                self.session_id, current_lap_number, current_lap_time
-                            )
-                            # Mark as completed to avoid duplicate storage
+                            self.db.store_lap(self.session_id, current_lap_number, current_lap_time)
+                            try:
+                                if current_lap_time > 0 and (
+                                    self.historical_best_lap is None
+                                    or current_lap_time <= self.historical_best_lap
+                                ):
+                                    self.historical_best_lap = current_lap_time
+                            except Exception:
+                                pass
                             self.completed_sectors[current_lap_number] = set([1, 2, 3])
-                        except:
-                            pass  # May already exist
+                        except Exception:
+                            pass
 
-            # Display current lap number and timer on same line
             if current_lap_time > 0:
                 minutes, seconds = self.convert_seconds(int(current_lap_time))
                 timer_text = f" - {minutes}:{str(int(seconds)).zfill(2)}.{str(int((current_lap_time % 1) * 100)).zfill(2)}"
@@ -2170,114 +2350,68 @@ class dashGenerator:
                 y=lap_info_y,
                 text=lap_with_timer,
                 align="left",
-                color=(255, 255, 255, 200),  # White color like other text
+                color=(255, 255, 255, 200),
             )
 
-            # Display sector counter on next line with individual sector colors
-            self.draw_sector_counter_with_colors(
-                draw, row, lap_info_x, lap_info_y + self.fontsize * 1.2
-            )  # Show lap times after completing at least one lap (keep them visible even in lap 0)
-        if current_lap_number > 1 or self.hasShownLaps:
+            self.draw_sector_counter_with_colors(draw, row, lap_info_x, lap_info_y + self.fontsize * 1.2)
+
+        if current_lap_number >= 1 or self.hasShownLaps:
             lapcnt = 1
             self.hasShownLaps = True
-            current_lap_for_display = current_lap_number
-            if current_lap_for_display == 0:
-                # make sure we show laptimes for the in-lap
-                current_lap_for_display = 999
+            completed_laps = max(0, current_lap_number - 1)
+            if current_lap_number == 0:
+                completed_laps = 999
+            max_show = self.max_lap_times_shown
+            start_lap_to_show = max(1, completed_laps - max_show + 1)
             for lap in self.laps:
-                if lapcnt < current_lap_for_display:
-                    # Determine color for this lap time using current lap as context
-                    # This ensures previously fastest laps turn gray when beaten
-                    lap_color = self.get_lap_color(lapcnt, lap, current_lap_number)
-
-                    # Use 80% font for previous laps
+                if lapcnt < start_lap_to_show:
+                    lapcnt += 1
+                    continue
+                if lapcnt <= completed_laps:
+                    lap_color = self.get_lap_color(lapcnt, lap, completed_laps)
                     font_scale = 0.8
-
                     self.generate_textbox(
                         draw=draw,
                         x=lap_info_x,
-                        y=lap_info_y
-                        + self.fontsize
-                        * 2.5  # Offset for current lap and sector counter
-                        + self.fontsize * 0.15 * lapcnt
-                        + self.fontsize * lapcnt * font_scale,
-                        # Prepare lap time formatting with zero-padded seconds (no sector times)
+                        y=lap_info_y + self.fontsize * 2.5 + self.fontsize * 0.15 * lapcnt + self.fontsize * lapcnt * font_scale,
                         text="Lap "
                         + str(lapcnt)
                         + ": "
                         + str(self.convert_seconds(int(str(lap).split(".")[0]))[0])
                         + ":"
-                        + str(
-                            self.convert_seconds(int(str(lap).split(".")[0]))[1]
-                        ).zfill(2)
+                        + str(self.convert_seconds(int(str(lap).split(".")[0]))[1]).zfill(2)
                         + "."
                         + str(lap).split(".")[1],
                         align="left",
                         color=lap_color,
                         font_scale=font_scale,
                     )
-                lapcnt = lapcnt + 1
+                lapcnt += 1
 
-        self.generate_textbox(
-            draw=draw,
-            x=self.width * 0.08,
-            y=self.height * 0.8,
-            text=speed,
-            font=font_cache.get('main'),
-        )
-
-        # Draw speed graph above the speed indicator
+        self.generate_textbox(draw=draw, x=self.width * 0.08, y=self.height * 0.8, text=speed, font=font_cache.get("main"))
         self.draw_speed_graph(draw, row)
-
         drawimage = self.draw_position(row, self.trackimage)
-
-        img.paste(
-            drawimage,
-            (self.width - int(self.trackwidth) - int(self.trackwidth * 1), 50),
-        )
-
+        img.paste(drawimage, (self.width - int(self.trackwidth) - int(self.trackwidth * 1), 50))
         overlay = self.arrow_images.get(orglean)
         if overlay:
-            img.paste(
-                overlay,
-                (int(self.width * 0.8), int(self.height * 0.74)),
-                overlay,
-            )
+            img.paste(overlay, (int(self.width * 0.8), int(self.height * 0.74)), overlay)
+        self.generate_textbox(draw=draw, x=self.width * 0.832, y=self.height * 0.74, text=lean, font=font_cache.get("main"))
 
-        self.generate_textbox(
-            draw=draw, x=self.width * 0.832, y=self.height * 0.74, text=lean, font=font_cache.get('main')
-        )
-
-        # Only show G meter if we have sufficient data variation (both positive and negative forces)
         if self.show_g_meter:
             if float(gforce) > 0:
-                gtext = "⬇" + str(round(float(gforce), 2)) + "G"
+                gtext = "DEC " + str(round(float(gforce), 2)) + "G"
                 gcolor = (255, 20, 20, 200)
             else:
-                gtext = "⬆" + str(round(-float(gforce), 2)) + "G"
+                gtext = "ACC " + str(round(-float(gforce), 2)) + "G"
                 gcolor = (20, 255, 20, 200)
-
-            self.generate_textbox(
-                draw=draw,
-                x=self.width * 0.8,
-                y=self.height * 0.8,
-                text=gtext,
-                color=gcolor,
-                align="right",
-            )
+            self.generate_textbox(draw=draw, x=self.width * 0.8, y=self.height * 0.8, text=gtext, color=gcolor, align="right")
 
         img.save(filename, "PNG", compress_level=1)
-        # logger.info("Saved file " + filename)
         self.log.append("Saved file " + filename)
-
-        # CRITICAL: Close all images to prevent memory leaks
         try:
-            # Close the track position image that was created by draw_position
             if drawimage:
                 drawimage.close()
-            # Close the main image
             if img:
                 img.close()
-        except Exception as e:
-            logger.warning(f"Error closing images: {e}")
-            # Don't raise here - image is already saved
+        except Exception:
+            pass

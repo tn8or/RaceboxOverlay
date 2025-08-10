@@ -9,3 +9,7 @@ __pycache/*
 *svg
 laptimes.db
 csv.old
+TEMPORAL_COLORING_SUMMARY.md
+test_complete_temporal_system.py
+test_speed_graph_logic.py
+.venv

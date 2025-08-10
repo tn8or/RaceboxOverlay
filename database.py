@@ -369,3 +369,57 @@ class LapTimeDatabase:
                 laps.append((lap_number, lap_time, sectors))
 
             return laps
+
+    def get_fastest_lap_up_to_date(self, session_date: str, track_name: str) -> Optional[float]:
+        """
+        Get the fastest lap time in database up to the given session date for this track.
+
+        Args:
+            session_date: Date string in format used by sessions (e.g., "01/08/2025")
+            track_name: Name of the track
+
+        Returns:
+            Fastest lap time as float, or None if no laps found
+        """
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT MIN(l.lap_time)
+                FROM laps l
+                JOIN sessions s ON l.session_id = s.id
+                WHERE s.track_name = ? AND s.session_date <= ?
+                """,
+                (track_name, session_date),
+            )
+
+            result = cursor.fetchone()
+            return result[0] if result and result[0] is not None else None
+
+    def get_fastest_sector_up_to_date(self, session_date: str, track_name: str, sector_number: int) -> Optional[float]:
+        """
+        Get the fastest sector time in database up to the given session date for this track and sector.
+
+        Args:
+            session_date: Date string in format used by sessions (e.g., "01/08/2025")
+            track_name: Name of the track
+            sector_number: Sector number (1, 2, 3, etc.)
+
+        Returns:
+            Fastest sector time as float, or None if no sectors found
+        """
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT MIN(sec.sector_time)
+                FROM sectors sec
+                JOIN laps l ON sec.lap_id = l.id
+                JOIN sessions s ON l.session_id = s.id
+                WHERE s.track_name = ? AND s.session_date <= ? AND sec.sector_number = ?
+                """,
+                (track_name, session_date, sector_number),
+            )
+
+            result = cursor.fetchone()
+            return result[0] if result and result[0] is not None else None
