@@ -1664,8 +1664,13 @@ class dashGenerator:
         total_rows = len(self.rows)
         total_batches = (total_rows + batch_size - 1) // batch_size
 
-        # Max concurrent FFmpeg processes for CPU sharing (no semaphore GIL overhead)
-        max_concurrent_ffmpeg = 2
+        # Max concurrent FFmpeg processes. Default 1 to keep a single open slot
+        # and start encoding a segment as soon as a batch is ready. Can be
+        # overridden via env RB_MAX_CONCURRENT_FFMPEG.
+        try:
+            max_concurrent_ffmpeg = int(os.environ.get("RB_MAX_CONCURRENT_FFMPEG", "1"))
+        except Exception:
+            max_concurrent_ffmpeg = 1
 
         # List to collect all segment paths and ffmpeg tasks
         segment_paths = []
@@ -1909,32 +1914,28 @@ class dashGenerator:
         """Create a video segment from a batch of images without semaphore GIL overhead"""
         logger.info("Starting ffmpeg for batch %d...", batch_idx + 1)
 
-        # Simple process limiting without asyncio semaphores (eliminates GIL contention)
-        import time
-
+        # Simple process limiting without blocking the event loop
         while True:
-            # Count active FFmpeg processes using system tools (no Python GIL involved)
             try:
-                import subprocess
-
-                result = subprocess.run(
-                    ["pgrep", "-c", "ffmpeg"], capture_output=True, text=True
+                # Count active FFmpeg processes using system tools in a thread
+                result = await asyncio.to_thread(
+                    subprocess.run,
+                    ["pgrep", "-c", "ffmpeg"],
+                    capture_output=True,
+                    text=True,
                 )
                 active_count = (
                     int(result.stdout.strip()) if result.returncode == 0 else 0
                 )
-
                 if active_count < max_concurrent:
                     break
-
                 logger.info(
                     "Waiting for FFmpeg slot (current: %d/%d)...",
                     active_count,
                     max_concurrent,
                 )
-                time.sleep(0.1)  # Brief wait without blocking other tasks
+                await asyncio.sleep(0.1)
             except Exception:
-                # Fallback: just proceed if we can't count processes
                 break
 
         logger.info(
@@ -2026,8 +2027,8 @@ class dashGenerator:
                 )
             logger.debug("FFmpeg command: %s", " ".join(cmd.compile()))
 
-            # Run FFmpeg directly without asyncio thread pool to eliminate GIL contention
-            self._run_ffmpeg_with_nice(cmd)
+            # Run FFmpeg without blocking event loop
+            await asyncio.to_thread(self._run_ffmpeg_with_nice, cmd)
 
             # One-time verification: ensure HEVC output actually preserves alpha; otherwise fallback to ProRes
             if (
@@ -2035,7 +2036,7 @@ class dashGenerator:
                 and not getattr(self, "_validated_alpha", False)
             ):
                 try:
-                    result = subprocess.run(
+                    result = await asyncio.to_thread(
                         [
                             "ffprobe",
                             "-v",
@@ -2072,7 +2073,7 @@ class dashGenerator:
                             )
                             .overwrite_output()
                         )
-                        self._run_ffmpeg_with_nice(cmd_fallback)
+                        await asyncio.to_thread(self._run_ffmpeg_with_nice, cmd_fallback)
                     else:
                         logger.info("Verified HEVC pix_fmt %s includes alpha", out_pix_fmt)
                     self._validated_alpha = True
