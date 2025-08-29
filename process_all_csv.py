@@ -12,6 +12,8 @@ import time
 from pathlib import Path
 
 from cmdline import parse_file
+from backfill_speed_curves import process_csv_fast
+from database import LapTimeDatabase
 
 
 async def process_csv_file(csv_file):
@@ -59,6 +61,17 @@ async def main():
         print(f"  {i}. {os.path.basename(csv_file)}")
 
     print(f"\n🚀 Starting batch processing...")
+
+    # Pre-index pass: ingest all CSVs into DB (sessions, laps, sectors, curves)
+    # This ensures DB has complete data even if render processing is out of order.
+    print("\n📚 Pre-indexing sessions/laps/sectors/curves into DB (fast path)...")
+    db = LapTimeDatabase()
+    pre_ok = 0
+    for csv_file in csv_files:
+        ok = await process_csv_fast(csv_file, db)
+        if ok:
+            pre_ok += 1
+    print(f"✅ Pre-indexed {pre_ok}/{len(csv_files)} CSVs into DB")
 
     # Process files one by one
     total_start = time.time()

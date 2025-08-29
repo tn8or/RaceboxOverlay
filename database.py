@@ -4,8 +4,8 @@ Database module for storing lap times and sector data
 
 import logging
 import sqlite3
-from datetime import datetime
-from typing import Dict, List, Optional, Tuple
+import json
+from typing import List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +74,44 @@ class LapTimeDatabase:
                 "CREATE INDEX IF NOT EXISTS idx_sectors_lap ON sectors (lap_id)"
             )
 
+            # Create speed_curves table to persist normalized lap speed curves
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS speed_curves (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id INTEGER NOT NULL,
+                    lap_number INTEGER NOT NULL,
+                    points_json TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (session_id) REFERENCES sessions (id),
+                    UNIQUE(session_id, lap_number)
+                )
+                """
+            )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_speed_curves_session_lap ON speed_curves (session_id, lap_number)"
+            )
+
+            # Create lean_curves table to persist normalized lap lean curves
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS lean_curves (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id INTEGER NOT NULL,
+                    lap_number INTEGER NOT NULL,
+                    points_json TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (session_id) REFERENCES sessions (id),
+                    UNIQUE(session_id, lap_number)
+                )
+                """
+            )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_lean_curves_session_lap ON lean_curves (session_id, lap_number)"
+            )
+
             conn.commit()
             logger.info("Database initialized successfully")
 
@@ -95,7 +133,7 @@ class LapTimeDatabase:
 
             result = cursor.fetchone()
             if result:
-                logger.info(f"Found existing session ID: {result[0]}")
+                logger.info("Found existing session ID: %s", result[0])
                 return result[0]
 
             # Create new session
@@ -109,7 +147,7 @@ class LapTimeDatabase:
 
             session_id = cursor.lastrowid
             conn.commit()
-            logger.info(f"Created new session ID: {session_id}")
+            logger.info("Created new session ID: %s", session_id)
             return session_id
 
     def store_lap_with_sectors(
@@ -133,7 +171,7 @@ class LapTimeDatabase:
 
                 if existing_lap:
                     logger.debug(
-                        f"Lap {lap_number} already exists for session {session_id}"
+                        "Lap %s already exists for session %s", lap_number, session_id
                     )
                     return False
 
@@ -161,12 +199,12 @@ class LapTimeDatabase:
 
                 conn.commit()
                 logger.info(
-                    f"Stored lap {lap_number}: {lap_time}s with {len(sector_times)} sectors"
+                    "Stored lap %s: %ss with %s sectors", lap_number, lap_time, len(sector_times)
                 )
                 return True
 
             except sqlite3.IntegrityError as e:
-                logger.warning(f"Lap {lap_number} already exists: {e}")
+                logger.warning("Lap %s already exists: %s", lap_number, e)
                 return False
 
     def store_lap(self, session_id: int, lap_number: int, lap_time: float) -> bool:
@@ -184,7 +222,7 @@ class LapTimeDatabase:
 
                 if existing_lap:
                     logger.debug(
-                        f"Lap {lap_number} already exists for session {session_id}"
+                        "Lap %s already exists for session %s", lap_number, session_id
                     )
                     return False
 
@@ -198,11 +236,11 @@ class LapTimeDatabase:
                 )
 
                 conn.commit()
-                logger.info(f"Stored lap {lap_number}: {lap_time}s")
+                logger.info("Stored lap %s: %ss", lap_number, lap_time)
                 return True
 
             except sqlite3.IntegrityError as e:
-                logger.warning(f"Lap {lap_number} already exists: {e}")
+                logger.warning("Lap %s already exists: %s", lap_number, e)
                 return False
 
     def store_sector(
@@ -222,7 +260,7 @@ class LapTimeDatabase:
 
                 if not lap_result:
                     logger.warning(
-                        f"Lap {lap_number} not found for session {session_id}"
+                        "Lap %s not found for session %s", lap_number, session_id
                     )
                     return False
 
@@ -237,7 +275,7 @@ class LapTimeDatabase:
 
                 if existing_sector:
                     logger.debug(
-                        f"Sector {sector_number} already exists for lap {lap_number}"
+                        "Sector %s already exists for lap %s", sector_number, lap_number
                     )
                     return False
 
@@ -252,13 +290,13 @@ class LapTimeDatabase:
 
                 conn.commit()
                 logger.info(
-                    f"Stored sector {sector_number} for lap {lap_number}: {sector_time}s"
+                    "Stored sector %s for lap %s: %ss", sector_number, lap_number, sector_time
                 )
                 return True
 
             except sqlite3.IntegrityError as e:
                 logger.warning(
-                    f"Sector {sector_number} for lap {lap_number} already exists: {e}"
+                    "Sector %s for lap %s already exists: %s", sector_number, lap_number, e
                 )
                 return False
 
@@ -370,6 +408,22 @@ class LapTimeDatabase:
 
             return laps
 
+    def list_sessions(self) -> List[Tuple[int, str, str]]:
+        """
+        Return a list of sessions as tuples: (id, track_name, session_date)
+        Ordered by session_date ascending for deterministic iteration.
+        """
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT id, track_name, session_date
+                FROM sessions
+                ORDER BY session_date ASC, id ASC
+                """
+            )
+            return [(int(r[0]), str(r[1]), str(r[2])) for r in cursor.fetchall()]
+
     def get_fastest_lap_up_to_date(self, session_date: str, track_name: str) -> Optional[float]:
         """
         Get the fastest lap time in database up to the given session date for this track.
@@ -423,3 +477,386 @@ class LapTimeDatabase:
 
             result = cursor.fetchone()
             return result[0] if result and result[0] is not None else None
+
+    # New datetime-aware helpers (use sessions.date_utc for ordering)
+    def get_fastest_lap_up_to_datetime(self, date_utc: str, track_name: str) -> Optional[float]:
+        """Return min lap_time where session.date_utc <= given timestamp for track."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT MIN(l.lap_time)
+                FROM laps l
+                JOIN sessions s ON l.session_id = s.id
+                WHERE s.track_name = ? AND s.date_utc <= ?
+                """,
+                (track_name, date_utc),
+            )
+            row = cursor.fetchone()
+            return row[0] if row and row[0] is not None else None
+
+    def get_fastest_sector_up_to_datetime(self, date_utc: str, track_name: str, sector_number: int) -> Optional[float]:
+        """Return min sector_time where session.date_utc <= given timestamp for track/sector."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT MIN(sec.sector_time)
+                FROM sectors sec
+                JOIN laps l ON sec.lap_id = l.id
+                JOIN sessions s ON l.session_id = s.id
+                WHERE s.track_name = ? AND s.date_utc <= ? AND sec.sector_number = ?
+                """,
+                (track_name, date_utc, sector_number),
+            )
+            row = cursor.fetchone()
+            return row[0] if row and row[0] is not None else None
+
+    def get_fastest_sector_before_datetime(self, date_utc: str, track_name: str, sector_number: int) -> Optional[float]:
+        """Return min sector_time where session.date_utc < given timestamp for track/sector."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT MIN(sec.sector_time)
+                FROM sectors sec
+                JOIN laps l ON sec.lap_id = l.id
+                JOIN sessions s ON l.session_id = s.id
+                WHERE s.track_name = ? AND s.date_utc < ? AND sec.sector_number = ?
+                """,
+                (track_name, date_utc, sector_number),
+            )
+            row = cursor.fetchone()
+            return row[0] if row and row[0] is not None else None
+
+    def get_fastest_lap_up_to_date_details(self, session_date: str, track_name: str) -> Optional[Tuple[str, int, float]]:
+        """
+        Return details of the fastest lap up to the session date for a track.
+
+        Returns a tuple of (session_date, lap_number, lap_time), or None if missing.
+        """
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT s.session_date, l.lap_number, l.lap_time
+                FROM laps l
+                JOIN sessions s ON l.session_id = s.id
+                WHERE s.track_name = ? AND s.session_date <= ?
+                ORDER BY l.lap_time ASC, s.session_date ASC
+                LIMIT 1
+                """,
+                (track_name, session_date),
+            )
+            row = cursor.fetchone()
+            if row:
+                return row[0], int(row[1]), float(row[2])
+            return None
+
+    def get_fastest_lap_before_date_details(self, session_date: str, track_name: str) -> Optional[Tuple[str, int, float]]:
+        """
+        Return details of the fastest lap strictly before the session date for a track.
+
+        Returns a tuple of (session_date, lap_number, lap_time), or None if missing.
+        """
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT s.session_date, l.lap_number, l.lap_time
+                FROM laps l
+                JOIN sessions s ON l.session_id = s.id
+                WHERE s.track_name = ? AND s.session_date < ?
+                ORDER BY l.lap_time ASC, s.session_date ASC
+                LIMIT 1
+                """,
+                (track_name, session_date),
+            )
+            row = cursor.fetchone()
+            if row:
+                return row[0], int(row[1]), float(row[2])
+            return None
+
+    def get_fastest_lap_up_to_datetime_details(self, date_utc: str, track_name: str) -> Optional[Tuple[str, int, float]]:
+        """Return (session_date, lap_number, lap_time) for fastest lap with s.date_utc <= date_utc."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT s.session_date, l.lap_number, l.lap_time
+                FROM laps l
+                JOIN sessions s ON l.session_id = s.id
+                WHERE s.track_name = ? AND s.date_utc <= ?
+                ORDER BY l.lap_time ASC, s.date_utc ASC
+                LIMIT 1
+                """,
+                (track_name, date_utc),
+            )
+            row = cursor.fetchone()
+            if row:
+                return row[0], int(row[1]), float(row[2])
+            return None
+
+    def get_fastest_lap_before_datetime_details(self, date_utc: str, track_name: str) -> Optional[Tuple[str, int, float]]:
+        """Return (session_date, lap_number, lap_time) for fastest lap with s.date_utc < date_utc."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT s.session_date, l.lap_number, l.lap_time
+                FROM laps l
+                JOIN sessions s ON l.session_id = s.id
+                WHERE s.track_name = ? AND s.date_utc < ?
+                ORDER BY l.lap_time ASC, s.date_utc ASC
+                LIMIT 1
+                """,
+                (track_name, date_utc),
+            )
+            row = cursor.fetchone()
+            if row:
+                return row[0], int(row[1]), float(row[2])
+            return None
+
+    # ------------- Speed Curves (persisted normalized per-lap arrays) -------------
+
+    def get_session_id_by_track_and_date(self, track_name: str, session_date: str) -> Optional[int]:
+        """Return session id for a given track and session_date, or None if not found."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT id FROM sessions
+                WHERE track_name = ? AND session_date = ?
+                LIMIT 1
+                """,
+                (track_name, session_date),
+            )
+            row = cursor.fetchone()
+            return int(row[0]) if row else None
+
+    def upsert_speed_curve(self, session_id: int, lap_number: int, points: List[float]) -> bool:
+        """Insert or update a normalized speed curve for a session+lap.
+
+        Stores the list of floats as a JSON string.
+        Returns True if a row was inserted or updated successfully.
+        """
+        payload = json.dumps(list(points))
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            # Try UPDATE first
+            cursor.execute(
+                """
+                UPDATE speed_curves
+                SET points_json = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE session_id = ? AND lap_number = ?
+                """,
+                (payload, session_id, lap_number),
+            )
+            if cursor.rowcount and cursor.rowcount > 0:
+                conn.commit()
+                return True
+            # Otherwise INSERT
+            try:
+                cursor.execute(
+                    """
+                    INSERT INTO speed_curves (session_id, lap_number, points_json)
+                    VALUES (?, ?, ?)
+                    """,
+                    (session_id, lap_number, payload),
+                )
+                conn.commit()
+                return True
+            except sqlite3.IntegrityError:
+                # Race or unique constraint hit: do an UPDATE as fallback
+                cursor.execute(
+                    """
+                    UPDATE speed_curves
+                    SET points_json = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE session_id = ? AND lap_number = ?
+                    """,
+                    (payload, session_id, lap_number),
+                )
+                conn.commit()
+                return True
+
+    def get_speed_curve(self, session_id: int, lap_number: int) -> Optional[List[float]]:
+        """Return the stored speed curve points for a given session and lap, if present."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT points_json FROM speed_curves
+                WHERE session_id = ? AND lap_number = ?
+                LIMIT 1
+                """,
+                (session_id, lap_number),
+            )
+            row = cursor.fetchone()
+            if not row or not row[0]:
+                return None
+
+    # ---------------- Lean Curves ----------------
+
+    def upsert_lean_curve(self, session_id: int, lap_number: int, points: List[float]) -> bool:
+        """Insert or update normalized lean curve for a session+lap."""
+        payload = json.dumps(list(points))
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            # Try UPDATE first
+            cursor.execute(
+                """
+                UPDATE lean_curves
+                SET points_json = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE session_id = ? AND lap_number = ?
+                """,
+                (payload, session_id, lap_number),
+            )
+            if cursor.rowcount and cursor.rowcount > 0:
+                conn.commit()
+                return True
+            try:
+                cursor.execute(
+                    """
+                    INSERT INTO lean_curves (session_id, lap_number, points_json)
+                    VALUES (?, ?, ?)
+                    """,
+                    (session_id, lap_number, payload),
+                )
+                conn.commit()
+                return True
+            except sqlite3.IntegrityError:
+                cursor.execute(
+                    """
+                    UPDATE lean_curves
+                    SET points_json = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE session_id = ? AND lap_number = ?
+                    """,
+                    (payload, session_id, lap_number),
+                )
+                conn.commit()
+                return True
+
+    def get_lean_curve(self, session_id: int, lap_number: int) -> Optional[List[float]]:
+        """Return the stored lean curve points for a given session and lap, if present."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT points_json FROM lean_curves
+                WHERE session_id = ? AND lap_number = ?
+                LIMIT 1
+                """,
+                (session_id, lap_number),
+            )
+            row = cursor.fetchone()
+            if not row or not row[0]:
+                return None
+            try:
+                return list(json.loads(row[0]))
+            except ValueError:
+                return None
+
+    def get_best_prior_session_lean_curve_by_datetime(self, date_utc: str, track_name: str) -> Optional[List[float]]:
+        """Return lean curve points for fastest lap strictly before given date_utc for track."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT lc.points_json
+                FROM lean_curves lc
+                JOIN sessions s ON lc.session_id = s.id
+                JOIN laps l ON l.session_id = s.id AND l.lap_number = lc.lap_number
+                WHERE s.track_name = ? AND s.date_utc < ?
+                ORDER BY l.lap_time ASC, s.date_utc ASC
+                LIMIT 1
+                """,
+                (track_name, date_utc),
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            try:
+                return list(json.loads(row[0]))
+            except ValueError:
+                return None
+
+    def get_best_prior_session_lean_curve(self, session_date: str, track_name: str) -> Optional[List[float]]:
+        """Return lean curve points for fastest lap strictly before given session_date for track."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT lc.points_json
+                FROM lean_curves lc
+                JOIN sessions s ON lc.session_id = s.id
+                JOIN laps l ON l.session_id = s.id AND l.lap_number = lc.lap_number
+                WHERE s.track_name = ? AND s.session_date < ?
+                ORDER BY l.lap_time ASC, s.session_date ASC
+                LIMIT 1
+                """,
+                (track_name, session_date),
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            try:
+                return list(json.loads(row[0]))
+            except ValueError:
+                return None
+            try:
+                return list(json.loads(row[0]))
+            except ValueError:
+                return None
+
+    def get_best_prior_session_curve(self, session_date: str, track_name: str) -> Optional[List[float]]:
+        """
+        Return the curve points for the fastest lap strictly before the given session date for a track.
+
+        This joins speed_curves to laps/sessions and selects the same lap that would be considered
+        the prior-session purple, if a curve exists for it.
+        """
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT sc.points_json
+                FROM speed_curves sc
+                JOIN sessions s ON sc.session_id = s.id
+                JOIN laps l ON l.session_id = s.id AND l.lap_number = sc.lap_number
+                WHERE s.track_name = ? AND s.session_date < ?
+                ORDER BY l.lap_time ASC, s.session_date ASC
+                LIMIT 1
+                """,
+                (track_name, session_date),
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            try:
+                return list(json.loads(row[0]))
+            except ValueError:
+                return None
+
+    def get_best_prior_session_curve_by_datetime(self, date_utc: str, track_name: str) -> Optional[List[float]]:
+        """Return curve points for fastest lap strictly before given date_utc for track."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT sc.points_json
+                FROM speed_curves sc
+                JOIN sessions s ON sc.session_id = s.id
+                JOIN laps l ON l.session_id = s.id AND l.lap_number = sc.lap_number
+                WHERE s.track_name = ? AND s.date_utc < ?
+                ORDER BY l.lap_time ASC, s.date_utc ASC
+                LIMIT 1
+                """,
+                (track_name, date_utc),
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            try:
+                return list(json.loads(row[0]))
+            except ValueError:
+                return None

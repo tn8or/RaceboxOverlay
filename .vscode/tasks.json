@@ -1,0 +1,101 @@
+{
+    // Make-like VS Code tasks for common workflows
+    "$schema": "vscode://schemas/tasks",
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Racebox: Install Deps",
+            "type": "shell",
+            "command": ".venv/bin/python -m pip install -r requirements.txt",
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [],
+            "dependsOn": [
+                "Racebox: Ensure venv"
+            ],
+            "dependsOrder": "sequence"
+        },
+        {
+            "label": "Racebox: Process All CSVs",
+            "type": "shell",
+            "command": ".venv/bin/python process_all_csv.py",
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [],
+            "dependsOn": [
+                "Racebox: Ensure venv"
+            ],
+            "dependsOrder": "sequence"
+        },
+        {
+            "label": "Racebox: Generate Overlay",
+            "type": "shell",
+            "command": ".venv/bin/python cmdline.py ${input:csvPath}",
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [],
+            "dependsOn": [
+                "Racebox: Ensure venv"
+            ],
+            "dependsOrder": "sequence"
+        },
+        {
+            "label": "Racebox: Run Tests",
+            "type": "shell",
+            "command": ".venv/bin/python -m pytest -q",
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [],
+            "dependsOn": [
+                "Racebox: Ensure venv"
+            ],
+            "dependsOrder": "sequence"
+        },
+        {
+            "label": "Racebox: Generate Overlay (Preview, No Alpha)",
+            "type": "shell",
+            "command": "RB_PREVIEW_NO_ALPHA=1 .venv/bin/python cmdline.py ${input:csvPath}",
+            "options": {
+                "cwd": "${workspaceFolder}",
+                "shell": {
+                    "executable": "/bin/zsh",
+                    "args": [
+                        "-c"
+                    ]
+                }
+            },
+            "problemMatcher": [],
+            "dependsOn": [
+                "Racebox: Ensure venv"
+            ],
+            "dependsOrder": "sequence"
+        },
+        {
+            "label": "Racebox: Ensure venv",
+            "type": "shell",
+            "command": "[ -d .venv ] || python -m venv .venv; .venv/bin/python -m pip install -r requirements.txt",
+            "options": {
+                "cwd": "${workspaceFolder}",
+                "shell": {
+                    "executable": "/bin/zsh",
+                    "args": [
+                        "-c"
+                    ]
+                }
+            },
+            "problemMatcher": []
+        }
+    ],
+    "inputs": [
+        {
+            "id": "csvPath",
+            "type": "promptString",
+            "description": "Path to the Racebox CSV file",
+            "default": "./csv/session.csv"
+        }
+    ]
+}

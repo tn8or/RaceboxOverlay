@@ -16,6 +16,7 @@ pycparser
 python-dotenv
 python-multipart
 PyYAML
+pytest
 psutil
 rich
 rich-toolkit

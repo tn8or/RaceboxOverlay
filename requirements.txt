@@ -39,6 +39,8 @@ idna==3.10
     # via
     #   -r requirements.in
     #   anyio
+iniconfig==2.1.0
+    # via pytest
 jinja2==3.1.6
     # via -r requirements.in
 markdown-it-py==3.0.0
@@ -53,6 +55,7 @@ packaging==25.0
     # via
     #   -r requirements.in
     #   black
+    #   pytest
 pathspec==0.12.1
     # via
     #   -r requirements.in
@@ -68,6 +71,8 @@ platformdirs==4.3.8
     # via
     #   -r requirements.in
     #   black
+pluggy==1.6.0
+    # via pytest
 psutil==7.0.0
     # via -r requirements.in
 pycparser==2.22
@@ -75,7 +80,11 @@ pycparser==2.22
     #   -r requirements.in
     #   cffi
 pygments==2.19.2
-    # via rich
+    # via
+    #   pytest
+    #   rich
+pytest==8.4.1
+    # via -r requirements.in
 python-dotenv==1.1.1
     # via -r requirements.in
 python-multipart==0.0.20

@@ -15,9 +15,153 @@ from datetime import datetime, timedelta
 from multiprocessing import cpu_count
 
 # Third-party and local imports
-import ffmpeg
+try:
+    import ffmpeg  # type: ignore
+except Exception:  # Allow tests to import helpers without ffmpeg installed
+    ffmpeg = None  # type: ignore
+from typing import List, Optional, Tuple
+
 from PIL import Image, ImageDraw, ImageFont
+
 from database import LapTimeDatabase
+
+
+def compute_lap_color(
+    historical_best_lap: Optional[float],
+    session_laps: List[float],
+    lap_number: int,
+    context_lap: Optional[int] = None,
+) -> Tuple[int, int, int, int]:
+    """
+    Compute the color for a lap using temporal rules.
+
+    - Purple: lap_time <= historical_best_lap from prior sessions (only if historical exists)
+    - Green: fastest lap in current session up to context_lap (but not purple)
+    - White: all other laps
+    """
+    try:
+        if lap_number <= 0 or lap_number > len(session_laps):
+            return (255, 255, 255, 200)
+
+        current_context = context_lap if context_lap is not None else lap_number
+        current_context = max(1, min(current_context, len(session_laps)))
+
+        lap_time = session_laps[lap_number - 1]
+
+        if historical_best_lap is not None and lap_time <= historical_best_lap:
+            return (128, 0, 128, 255)
+
+        session_fastest_time = None
+        session_fastest_lap = None
+        for i in range(1, current_context + 1):
+            t = session_laps[i - 1]
+            if session_fastest_time is None or t < session_fastest_time:
+                session_fastest_time = t
+                session_fastest_lap = i
+
+        if session_fastest_lap == lap_number:
+            return (0, 255, 0, 255)
+
+        return (255, 255, 255, 200)
+
+    except Exception as ex:
+        logger.warning("compute_lap_color failed: %s", ex)
+        return (255, 255, 255, 200)
+
+
+def compute_sector_color(
+    historical_best_sector_time: Optional[float],
+    session_sector_series: List[Optional[float]],
+    sector_time: float,
+    context_index: Optional[int] = None,
+) -> Tuple[int, int, int, int]:
+    """
+    Compute sector color using temporal rules for a single sector across laps.
+
+    Inputs:
+    - historical_best_sector_time: best prior-session time for this sector (None means no historical; do not color purple by default)
+    - session_sector_series: list of sector times for this sector across laps (index 0 is lap 1)
+    - sector_time: the sector time for the lap being colored
+    - context_index: index (1-based) up to which to consider session best; if None, uses len(series)
+    """
+    try:
+        # Purple only if historical exists and this sector time beats or equals it
+        if (
+            historical_best_sector_time is not None
+            and sector_time <= historical_best_sector_time
+        ):
+            return (128, 0, 128, 255)
+
+        # Session fastest-so-far
+        n = len(session_sector_series)
+        ctx = max(1, min(context_index or n, n)) if n > 0 else 0
+        session_best = None
+        for i in range(ctx):
+            t = session_sector_series[i]
+            if t is None:
+                continue
+            if session_best is None or t < session_best:
+                session_best = t
+        if session_best is not None and sector_time <= session_best:
+            return (0, 255, 0, 255)
+
+        return (180, 180, 180, 180)
+    except Exception as ex:
+        logger.warning("compute_sector_color failed: %s", ex)
+        return (180, 180, 180, 180)
+
+
+def compute_significant_laps_for_speed_graph(
+    historical_best_lap: Optional[float], session_laps: List[float], current_lap: int
+) -> List[int]:
+    """
+    Select the laps to show in the speed graph: current, purple (if any), and green if different.
+    Returns a list of lap numbers.
+    """
+    try:
+        significant: List[int] = []
+        n = len(session_laps)
+        # Current lap (white) if active
+        if current_lap > 0:
+            significant.append(current_lap)
+
+        # Completed window
+        completed = max(0, current_lap - 1) if current_lap > 0 else n
+
+        purple_num = None
+        if historical_best_lap is not None and completed > 0:
+            best_time = None
+            for i in range(1, completed + 1):
+                t = session_laps[i - 1]
+                if t is None:
+                    continue
+                if t <= historical_best_lap and (best_time is None or t < best_time):
+                    best_time = t
+                    purple_num = i
+            if purple_num is not None and purple_num not in significant:
+                significant.append(purple_num)
+
+        # Session best among completed, excluding purple
+        if completed > 0:
+            best_t = None
+            best_i = None
+            for i in range(1, completed + 1):
+                t = session_laps[i - 1]
+                if best_t is None or t < best_t:
+                    best_t = t
+                    best_i = i
+            if (
+                best_i is not None
+                and best_i != purple_num
+                and best_i not in significant
+            ):
+                significant.append(best_i)
+
+        return sorted(significant)
+    except Exception as ex:
+        logger.warning("compute_significant_laps_for_speed_graph failed: %s", ex)
+        return []
+
 
 def setup_logging():
     logger = logging.getLogger()
@@ -51,25 +195,24 @@ def generate_single_image_worker(row_data, config_data):
         width = config_data["width"]
         height = config_data["height"]
         fontsize = config_data["fontsize"]
-        show_g_meter = config_data["show_g_meter"]
-        maxaccg = config_data["maxaccg"]
-        maxdecg = config_data["maxdecg"]
 
-        # Generate image using the same logic as generate_image method (simplified)
+        # Create new image canvas in this process
+        img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+
+        # Extract row data (simplified)
         frame = row_data["Record"]
         speed = row_data["Speed"]
         speed = speed[:-3] + " km/h"
+        lap = "Lap: " + row_data["Lap"]
         lean_val = float(row_data["LeanAngle"])
         lean_text = f"{abs(round(lean_val))} deg"
-        gforce = row_data["GForceX"]
 
         # Generate filename with frame number padded to 8 digits
         filename = foldername + "frame" + str(int(frame)).rjust(8, "0") + ".png"
 
-        img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
 
-        # Load font
+        # Create font for this process
         try:
             font = ImageFont.truetype(
                 "font/DejaVuSansCondensed-Bold.ttf", size=fontsize
@@ -77,64 +220,47 @@ def generate_single_image_worker(row_data, config_data):
         except Exception:
             font = ImageFont.load_default()
 
-        # Simple speed indicator (minimal implementation for performance)
-        draw_point = (width * 0.08, height * 0.8 + 6)
-        length = draw.textlength(speed, font=font)
-        draw.rounded_rectangle(
-            xy=(
-                (width * 0.08, height * 0.8 + fontsize * 0.2),
-                (width * 0.08 + length, height * 0.8 + fontsize + fontsize * 0.2),
-            ),
-            radius=5,
-            fill=(50, 50, 50, 80),
-            outline=None,
+        # Generate simple textbox function for this process
+        def generate_textbox_process(
+            draw, x, y, text, font, color=(255, 255, 255, 200)
+        ):
+            draw_point = (x, y + 6)
+            length = draw.textlength(text, font=font)
+            draw.rounded_rectangle(
+                xy=(
+                    (x, y + fontsize * 0.2),
+                    (x + length, y + fontsize + fontsize * 0.2),
+                ),
+                radius=5,
+                fill=(50, 50, 50, 80),
+                outline=None,
+            )
+            draw.text(draw_point, text, font=font, fill=color, align="center")
+
+        # Draw lap number (simplified)
+        current_lap_number = int(row_data["Lap"])
+        if current_lap_number > 0:
+            generate_textbox_process(
+                draw=draw,
+                x=width * 0.08,
+                y=50,
+                text=lap,
+                font=font,
+            )
+
+        # Draw speed indicator
+        generate_textbox_process(
+            draw=draw,
+            x=width * 0.08,
+            y=height * 0.8,
+            text=speed,
+            font=font,
         )
-        draw.text(draw_point, speed, font=font, fill=(255, 255, 255, 200))
 
-        # Add G-force display if enabled
-        if show_g_meter and (maxaccg > 0.1 and maxdecg > 0.1):
-            try:
-                gval = float(gforce)
-            except Exception:
-                gval = 0.0
-            if gval != 0.0:
-                if gval < 0:
-                    gtext = f"DEC {abs(round(gval, 2))}G"
-                    gcolor = (255, 20, 20, 200)
-                else:
-                    gtext = f"ACC {abs(round(gval, 2))}G"
-                    gcolor = (20, 255, 20, 200)
-
-                # G-force text
-                g_length = draw.textlength(gtext, font=font)
-                draw.rounded_rectangle(
-                    xy=(
-                        (width * 0.8 - g_length, height * 0.8 + fontsize * 0.2),
-                        (width * 0.8, height * 0.8 + fontsize + fontsize * 0.2),
-                    ),
-                    radius=5,
-                    fill=(50, 50, 50, 80),
-                    outline=None,
-                )
-                draw.text(
-                    (width * 0.8 - g_length, height * 0.8 + 6),
-                    gtext,
-                    font=font,
-                    fill=gcolor,
-                )
-
-        # Also draw lean (simple)
-        lean_len = draw.textlength(lean_text, font=font)
-        draw.rounded_rectangle(
-            xy=(
-                (width * 0.832, height * 0.74 + fontsize * 0.2),
-                (width * 0.832 + lean_len, height * 0.74 + fontsize + fontsize * 0.2),
-            ),
-            radius=5,
-            fill=(50, 50, 50, 80),
-            outline=None,
+        # Draw lean angle indicator
+        generate_textbox_process(
+            draw=draw, x=width * 0.832, y=height * 0.74, text=lean_text, font=font
         )
-        draw.text((width * 0.832, height * 0.74 + 6), lean_text, font=font, fill=(255, 255, 255, 200))
 
         # Save the image
         img.save(filename, "PNG", compress_level=1)
@@ -247,63 +373,58 @@ class dashGenerator:
     def __init__(self, rows, header, width, filename):
         self.tmpdir = tempfile.TemporaryDirectory(dir="/tmp")
         logger.info("Will work in %s", self.tmpdir.name)
-
-        # initialize global vars
-        self.maxspeed = float(0)
-        self.maxleanleft = float(0)
-        self.maxleanright = float(0)
-        self.maxaccg = float(0)
-        self.maxdecg = float(0)
-        self.maxlatitude = float(0)
-        self.minlatitude = float(360)
-        self.maxlongitude = float(0)
-        self.minlongitude = float(360)
+        # Core inputs and working state
+        self.rows = rows or []
+        self.header = header or []
         self.filename = filename
-        self.rows = rows
-        self.header = header
+        # Where to write frames
         self.foldername = self.tmpdir.name + "/"
+        # Logs and caches
         self.log = []
+        self._font_cache_by_size = {}
+        # Lap/time state
         self.laps = []
         self.hasShownLaps = False
         self.prevBest = 9999999999
-        self.trackimage = None
-        self.last_lap_number = 0  # Track the last lap number for lap timer updates
-        self.batch_performance_history = []  # Track batch performance for optimization
-        self.max_lap_times_shown = 10  # Cap how many previous lap times we render per frame
-        # Font cache keyed by pixel size to avoid repeated truetype loads
-        self._font_cache_by_size = {}
-        # Precomputed per-lap frame bounds: {lap_num: (start_frame, end_frame, total_frames)}
+        self.last_lap_number = 0
+        self.completed_sectors = {}
         self.lap_bounds = {}
-        # Cache of historical bests (session-date bounded)
-        self.historical_best_lap = None
-        self.historical_best_sector = {}
+        self.batch_performance_history = []
+        self.max_lap_times_shown = 6
+        # Track assets
+        self.trackimage = None
+        # Initialize global extrema used by preprocessing and layout
+        self.maxspeed = 0.0
+        self.maxleanleft = 0.0
+        self.maxleanright = 0.0
+        self.maxaccg = 0.0
+        self.maxdecg = 0.0
+        self.maxlatitude = 0.0
+        self.minlatitude = 360.0
+        self.maxlongitude = 0.0
+        self.minlongitude = 360.0
 
-        if width == 1920:
-            self.fontsize = 50
-            self.height = 1080
-            self.width = width
-            self.maxtracksize = 500
-            self.polygonwidth = 8
-            self.polygonmargin = 10
-            self.positionsize = 8
-        elif width == 3840:
-            self.fontsize = 100
-            self.width = width
-            self.height = 2160
-            self.maxtracksize = 1000
-            self.polygonwidth = 16
-            self.polygonmargin = 20
-            self.positionsize = 16
-        else:
-            self.fontsize = 30
-            self.height = 720
-            self.width = width
-            self.maxtracksize = 300
-            self.polygonwidth = 5
-            self.polygonmargin = 8
-            self.positionsize = 5
+        # Dynamic scaling based on 1280x720 baseline to keep layout consistent across 16:9 resolutions
+        self.width = int(width)
+        self.height = int(round(self.width * 9 / 16))
+        base_w = 1280.0
+        scale = max(0.25, float(self.width) / base_w)
 
-        # Add this block to set self.font
+        # Baseline values (from 1280x720 branch)
+        base_fontsize = 30
+        base_maxtracksize = 300
+        base_polygonwidth = 5
+        base_polygonmargin = 8
+        base_positionsize = 5
+
+        # Scaled values
+        self.fontsize = max(12, int(round(base_fontsize * scale)))
+        self.maxtracksize = int(round(base_maxtracksize * scale))
+        self.polygonwidth = max(1, int(round(base_polygonwidth * scale)))
+        self.polygonmargin = max(1, int(round(base_polygonmargin * scale)))
+        self.positionsize = max(2, int(round(base_positionsize * scale)))
+
+        # Set self.font and warm the font cache
         try:
             self.font = ImageFont.truetype(
                 "font/DejaVuSansCondensed-Bold.ttf", size=self.fontsize
@@ -318,7 +439,6 @@ class dashGenerator:
             )
         except Exception:
             self._font_cache_by_size[self.fontsize] = ImageFont.load_default()
-
         # Pre-warm a couple of commonly used font sizes to avoid first-use stalls
         try:
             scale_font_size = max(12, self.fontsize // 4)
@@ -331,16 +451,15 @@ class dashGenerator:
                     except Exception:
                         self._font_cache_by_size[s] = ImageFont.load_default()
         except Exception:
-            # Non-fatal: cache will fill lazily
             pass
 
         if not os.path.exists(self.foldername):
             os.mkdir(self.foldername)
+
         # iterate through rows to generate statistics
-        for row in rows:
+        for row in self.rows:
             if float(row["Speed"]) > float(self.maxspeed):
                 self.maxspeed = row["Speed"]
-            # negative lean is left, maybe
             if (
                 float(row["LeanAngle"]) < 0
                 and -float(row["LeanAngle"]) > self.maxleanright
@@ -361,6 +480,11 @@ class dashGenerator:
             if float(row["Longitude"]) < self.minlongitude:
                 self.minlongitude = float(row["Longitude"])
 
+        # Absolute max lean used for graph normalization (avoid div-by-zero)
+        self.max_lean = max(float(self.maxleanleft), float(self.maxleanright))
+        if self.max_lean <= 0:
+            self.max_lean = 1.0
+
         logger.info("latitudes %s %s", self.minlatitude, self.minlongitude)
 
         # G-force sanity check: only show G meter if we have both positive and negative values
@@ -376,122 +500,186 @@ class dashGenerator:
                 "G meter enabled: acc: %.2f, dec: %.2f", self.maxaccg, self.maxdecg
             )
 
-        self.genTrackPolygon()
+        # Parse lap/sector data from header and set up session metadata
+        self.sector_times = {}
+        self.real_time_sectors = {}
+        self.completed_sectors = {}
 
-        # Parse lap times and sector times from header
-        self.sector_times = {}  # {lap_number: [sector1, sector2, ...]}
-        self.real_time_sectors = (
-            {}
-        )  # Track sectors as they complete during video generation
-        self.completed_sectors = {}  # Track which sectors are completed for each lap
-        for row in header:
-            if row.startswith("Lap "):
-                lap_parts = row.split(",")
-                if len(lap_parts) > 1:
-                    lap_time = float(lap_parts[1].strip())
-                    if lap_time not in self.laps:
-                        self.laps.append(lap_time)
-
-                    # Extract lap number and sector times
-                    lap_number = int(lap_parts[0].split()[1])
-                    sectors = []
-                    if len(lap_parts) > 3 and lap_parts[2].strip() == "sectors":
-                        # Parse sector times (skip "sectors" and take the numeric values)
-                        for i in range(3, len(lap_parts)):
-                            try:
-                                sector_time = float(lap_parts[i].strip())
-                                if sector_time > 0:  # Only include valid sector times
-                                    sectors.append(sector_time)
-                            except ValueError:
-                                continue
-                    self.sector_times[lap_number] = sectors
-
-        # Extract track information from header
+        # Defaults for metadata until header parsing fills them
         self.track_name = "Unknown Track"
         self.session_date = "Unknown Date"
         self.date_utc = ""
 
-        for row in header:
-            if row.startswith("Track,"):
-                self.track_name = row.split(",")[1].strip()
-            elif row.startswith("Date UTC,"):
-                self.date_utc = row.split(",")[1].strip()
-            elif row.startswith("Date,"):
-                self.session_date = row.split(",")[1].strip()
+        try:
+            for line in self.header or []:
+                if isinstance(line, bytes):
+                    try:
+                        line = line.decode("utf-8", errors="ignore")
+                    except Exception:
+                        line = str(line)
+                if line.startswith("Track,"):
+                    self.track_name = line.split(",", 1)[1].strip()
+                elif line.startswith("Date UTC,"):
+                    self.date_utc = line.split(",", 1)[1].strip()
+                elif line.startswith("Date,"):
+                    self.session_date = line.split(",", 1)[1].strip()
+                elif line.startswith("Lap "):
+                    parts = [p.strip() for p in line.split(",")]
+                    try:
+                        lap_number = int(parts[0].split()[1])
+                    except Exception:
+                        lap_number = None
+                    if lap_number is not None:
+                        try:
+                            lap_time = float(parts[1])
+                        except Exception:
+                            lap_time = 0.0
+                        while len(self.laps) < lap_number:
+                            self.laps.append(0.0)
+                        self.laps[lap_number - 1] = lap_time
+                        sector_list = []
+                        if len(parts) > 2 and parts[2].lower() == "sectors":
+                            for p in parts[3:]:
+                                try:
+                                    st = float(p)
+                                    if st > 0:
+                                        sector_list.append(st)
+                                except Exception:
+                                    continue
+                        if sector_list:
+                            self.sector_times[lap_number] = sector_list
+        except Exception as e:
+            logger.warning("Header parsing failed or incomplete: %s", e)
 
-        # Initialize database
-        self.db = LapTimeDatabase()
-        self.session_id = self.db.get_or_create_session(
-            self.date_utc, self.track_name, self.session_date
+        # Initialize data structures for graphs and layout
+        self.speed_graph_data = {}
+        self.lean_graph_data = {}
+        self.speed_curve_points = 200
+        self.margin_fraction = 0.10
+        self.speed_graph_width = int(self.width * 0.20)
+        self.speed_graph_height = int(self.height * 0.08)
+        self.sector_color_cache = {}
+
+        # Asset cache for lean arrow overlays (preload safe degree range)
+        self.arrow_images = {}
+        try:
+            # Try to preload a wider angle range; missing files are skipped gracefully
+            for deg in range(-70, 71):
+                fname = os.path.join("angles", f"arrow_{deg:03d}.png")
+                if os.path.exists(fname):
+                    try:
+                        self.arrow_images[deg] = Image.open(fname).convert("RGBA")
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+        # Build the track polygon image sized to fit
+        try:
+            self.genTrackPolygon()
+        except Exception as e:
+            logger.warning("Track polygon generation failed: %s", e)
+
+        # Video/encoder defaults
+        # Preview (no alpha) toggle prefers hardware encoders and MP4 container
+        self.preview_no_alpha = os.environ.get("RB_PREVIEW_NO_ALPHA", "0") == "1"
+        self.video_container_ext = ".mov"
+        self.video_encoder = "prores_ks"
+        self.video_pix_fmt = "yuva444p10le"
+        self._validated_alpha = False
+        try:
+            if self.preview_no_alpha:
+                # No alpha: prefer hardware HEVC, fall back to libx265, use MP4
+                self.video_container_ext = ".mp4"
+                if self._has_ffmpeg_encoder("hevc_videotoolbox"):
+                    self.video_encoder = "hevc_videotoolbox"
+                    self.video_pix_fmt = "yuv420p"
+                elif self._has_ffmpeg_encoder("hevc_nvenc"):
+                    self.video_encoder = "hevc_nvenc"
+                    self.video_pix_fmt = "yuv420p"
+                else:
+                    # Software HEVC as preview fallback
+                    self.video_encoder = "libx265"
+                    self.video_pix_fmt = "yuv420p"
+            else:
+                # Alpha path: prefer HEVC with alpha on macOS, else ProRes 4444
+                if self._has_ffmpeg_encoder("hevc_videotoolbox"):
+                    if self._probe_hevc_alpha_support():
+                        self.video_encoder = "hevc_videotoolbox"
+                    else:
+                        self.video_encoder = "prores_ks"
+                        self.video_pix_fmt = "yuva444p10le"
+        except Exception:
+            pass
+        # Only force ProRes SW in alpha mode
+        if (
+            not self.preview_no_alpha
+            and os.environ.get("RB_FORCE_PRORES_SW", "0") == "1"
+        ):
+            self.video_encoder = "prores_ks"
+            self.video_pix_fmt = "yuva444p10le"
+        logger.info(
+            "Video encoder selected: %s, pix_fmt: %s (preview_no_alpha=%s, container=%s)",
+            self.video_encoder,
+            self.video_pix_fmt,
+            self.preview_no_alpha,
+            self.video_container_ext,
         )
 
-        # Store lap and sector data in database
-        for lap_num, lap_time in enumerate(self.laps, 1):
-            sectors = self.sector_times.get(lap_num, [])
-            self.db.store_lap_with_sectors(self.session_id, lap_num, lap_time, sectors)
-
-        # Post-DB initialization: logs, speed graph prep, caches, and arrow images
-        logger.info("found %s laps", len(self.laps))
-        logger.info("laps: %s", self.laps)
-        logger.info("Track: %s, Session: %s", self.track_name, self.session_date)
-        logger.info("general stats gathered")
-
-        # Initialize speed graph data structures
-        self.speed_graph_data = {}  # {lap_number: [(frame_index, speed), ...]}
-        self.current_lap_speeds = []  # Current lap speed data
-        self.speed_graph_width = int(self.width * 0.2)  # 20% screen width
-        self.speed_graph_height = int(self.height * 0.08)  # 8% screen height
-        self.max_laps_shown = 8  # Show only 8 laps max
-        # Preprocess once for speed graph and per-lap bounds
-        self._preprocess_speed_data()
-
-        # Cache historical bests for this session/track to avoid per-frame DB queries
+        # Initialize DB + session metadata and load historical references
         try:
-            # These are conservative caches; even if they become out-of-date mid-session,
-            # comparisons with "<=" still mark new records as purple correctly.
-            self.historical_best_lap = self.db.get_fastest_lap_up_to_date(
-                self.session_date, self.track_name
+            self.db = LapTimeDatabase()
+            self.session_id = self.db.get_or_create_session(
+                self.date_utc, self.track_name, self.session_date
             )
-            # We commonly use 3 sectors; compute up-front
-            for s in (1, 2, 3):
-                self.historical_best_sector[s] = self.db.get_fastest_sector_up_to_date(
-                    self.session_date, self.track_name, s
-                )
         except Exception as e:
-            logger.warning("Unable to pre-cache historical bests: %s", e)
+            logger.warning("Database init failed: %s", e)
+            self.db = None
+            self.session_id = None
 
-        # Initialize arrow_images dictionary
-        logger.info("Loading arrow images...")
-        self.arrow_images = {}
-        loaded_count = 0
-        for angle in range(-90, 91):
-            path = f"angles/arrow_{angle:03d}.png"
-            if os.path.exists(path):
-                try:
-                    self.arrow_images[angle] = Image.open(path).convert("RGBA")
-                    loaded_count += 1
-                except Exception as e:
-                    logger.warning("Failed to load arrow image %s: %s", path, e)
-        logger.info("Loaded %s arrow images successfully", loaded_count)
-        # Select video encoder and container
-        # Prefer HEVC with alpha via videotoolbox; fallback to software ProRes with alpha
-        self.video_encoder = "prores_ks"  # default CPU encoder
-        self.video_pix_fmt = "yuva444p10le"  # ProRes 4444 with alpha by default
-        self.video_container_ext = ".mov"
+        self.historical_best_lap = (
+            None
+            if not self.db
+            else (
+                (
+                    self.db.get_fastest_lap_before_datetime_details(
+                        self.date_utc, self.track_name
+                    )
+                    or (None, None, None)
+                )[2]
+            )
+        )
+        self.historical_best_sector = {}
+
+        self.historical_purple_curve = None
+        self.historical_purple_lean_curve = None
         try:
-            if self._has_ffmpeg_encoder("hevc_videotoolbox") and self._probe_hevc_alpha_support():
-                # Probe may set a working yuva* pix_fmt
-                if not self.video_pix_fmt.startswith("yuva"):
-                    self.video_pix_fmt = "yuva420p"
-                self.video_encoder = "hevc_videotoolbox"
-                logger.info("Using hardware HEVC (hevc_videotoolbox) with alpha")
-            else:
-                # Explicit fallback: software ProRes 4444 (alpha)
-                self.video_encoder = "prores_ks"
-                self.video_pix_fmt = "yuva444p10le"
-                logger.info("Using CPU ProRes (prores_ks) with alpha")
+            if self.db and self.track_name and (self.date_utc or self.session_date):
+                curve = self.db.get_best_prior_session_curve_by_datetime(
+                    self.date_utc, self.track_name
+                )
+                if not curve:
+                    curve = self.db.get_best_prior_session_curve(
+                        self.session_date, self.track_name
+                    )
+                self.historical_purple_curve = curve
+
+                lcurve = self.db.get_best_prior_session_lean_curve_by_datetime(
+                    self.date_utc, self.track_name
+                )
+                if not lcurve:
+                    lcurve = self.db.get_best_prior_session_lean_curve(
+                        self.session_date, self.track_name
+                    )
+                self.historical_purple_lean_curve = lcurve
         except Exception as e:
-            logger.warning("Encoder detection failed, defaulting to prores_ks: %s", e)
+            logger.warning("Could not load prior-session curves: %s", e)
+
+        # Build per-lap arrays and bounds for graphs
+        try:
+            self._preprocess_speed_data()
+        except Exception as e:
+            logger.warning("Speed/lean preprocessing failed: %s", e)
 
     def _get_font(self, size):
         """Return a cached truetype font at the requested pixel size."""
@@ -509,6 +697,7 @@ class dashGenerator:
         """Return True if the given FFmpeg encoder exists in this system."""
         try:
             import subprocess
+
             proc = subprocess.run(
                 ["ffmpeg", "-hide_banner", "-encoders"],
                 capture_output=True,
@@ -524,6 +713,8 @@ class dashGenerator:
 
         If alpha is preserved, also set self.video_pix_fmt to the working yuva* format.
         """
+        if getattr(self, "preview_no_alpha", False):
+            return False
         try:
             import subprocess
 
@@ -785,11 +976,26 @@ class dashGenerator:
             except:
                 pass
 
-        # Draw each sector with its own color
+        # Draw each sector with its own color (current lap row, 50% size)
         current_x = x
 
-        # Create font for text measurement
-        font = self._get_font(self.fontsize)
+        # Fonts for measurement at 50% scale
+        small_font = self._get_font(max(8, int(self.fontsize * 0.5)))
+
+        # Prefix label for the current line
+        current_label = "Current:"
+        label_color = (200, 200, 200, 200)
+        self.generate_textbox(
+            draw=draw,
+            x=current_x,
+            y=y,
+            text=current_label,
+            align="left",
+            color=label_color,
+            font_scale=0.5,
+        )
+        label_w = draw.textlength(current_label, font=small_font)
+        current_x += label_w + 25
 
         # Sector 1
         if 1 in self.completed_sectors[current_lap]:
@@ -805,6 +1011,8 @@ class dashGenerator:
                 ]  # Fallback to calculated
             s1_text = f"S1: {s1_time:.3f}"
             s1_color = self.get_sector_color(current_lap, 1, s1_time)
+            # Persist color for this sector to reuse when this lap becomes "Last"
+            self.sector_color_cache.setdefault(current_lap, {})[1] = s1_color
         else:
             s1_text = "S1:"
             s1_color = (200, 200, 200, 180)  # Gray for incomplete
@@ -816,9 +1024,10 @@ class dashGenerator:
             text=s1_text,
             align="left",
             color=s1_color,
+            font_scale=0.5,
         )
-        # Use proper text width for spacing
-        s1_width = draw.textlength(s1_text, font=font)
+        # Use proper text width for spacing (use scaled font)
+        s1_width = draw.textlength(s1_text, font=small_font)
         current_x += s1_width + 25  # Proper spacing between sectors
 
         # Sector 2 (only show if sector 1 is completed or sector 2 is in progress)
@@ -835,6 +1044,7 @@ class dashGenerator:
                 ]  # Fallback to calculated
             s2_text = f"S2: {s2_time:.3f}"
             s2_color = self.get_sector_color(current_lap, 2, s2_time)
+            self.sector_color_cache.setdefault(current_lap, {})[2] = s2_color
         elif 1 in self.completed_sectors[current_lap]:
             s2_text = "S2:"
             s2_color = (200, 200, 200, 180)  # Gray for incomplete
@@ -849,9 +1059,10 @@ class dashGenerator:
                 text=s2_text,
                 align="left",
                 color=s2_color,
+                font_scale=0.5,
             )
             # Use proper text width for spacing
-            s2_width = draw.textlength(s2_text, font=font)
+            s2_width = draw.textlength(s2_text, font=small_font)
             current_x += s2_width + 25  # Proper spacing between sectors
 
         # Sector 3 (only show if sector 2 is completed or sector 3 is in progress)
@@ -868,6 +1079,7 @@ class dashGenerator:
                 ]  # Fallback to calculated
             s3_text = f"S3: {s3_time:.3f}"
             s3_color = self.get_sector_color(current_lap, 3, s3_time)
+            self.sector_color_cache.setdefault(current_lap, {})[3] = s3_color
         elif 2 in self.completed_sectors[current_lap]:
             s3_text = "S3:"
             s3_color = (200, 200, 200, 180)  # Gray for incomplete
@@ -882,6 +1094,101 @@ class dashGenerator:
                 text=s3_text,
                 align="left",
                 color=s3_color,
+                font_scale=0.5,
+            )
+
+        # Draw previous lap sectors below current row, if available
+        prev_lap = current_lap - 1
+        if prev_lap >= 1 and prev_lap in self.sector_times:
+            prev_sectors = self.sector_times.get(prev_lap, [])
+            prev_x = x
+            # place below current row with small spacing
+            prev_y = y + int(self.fontsize * 0.6)
+            # Colors are computed per sector (temporal rules), using current lap as context
+
+            # Prefix label for the previous line
+            last_label = "Last:"
+            self.generate_textbox(
+                draw=draw,
+                x=prev_x,
+                y=prev_y,
+                text=last_label,
+                align="left",
+                color=label_color,
+                font_scale=0.5,
+            )
+            last_w = draw.textlength(last_label, font=small_font)
+            prev_x += last_w + 25
+
+            # S1 previous
+            if len(prev_sectors) >= 1 and prev_sectors[0] is not None:
+                prev_s1_time = prev_sectors[0]
+                prev_s1_text = f"S1: {prev_s1_time:.3f}"
+                # Prefer cached color persisted when it was current; fallback to a stable compute
+                prev_s1_color = self.sector_color_cache.get(prev_lap, {}).get(1)
+                if prev_s1_color is None:
+                    prev_s1_color = self.get_sector_color(
+                        prev_lap, 1, prev_s1_time, context_lap=prev_lap
+                    )
+            else:
+                prev_s1_text = "S1:"
+                prev_s1_color = (180, 180, 180, 180)
+            self.generate_textbox(
+                draw=draw,
+                x=prev_x,
+                y=prev_y,
+                text=prev_s1_text,
+                align="left",
+                color=prev_s1_color,
+                font_scale=0.5,
+            )
+            prev_s1_width = draw.textlength(prev_s1_text, font=small_font)
+            prev_x += prev_s1_width + 25
+
+            # S2 previous
+            if len(prev_sectors) >= 2 and prev_sectors[1] is not None:
+                prev_s2_time = prev_sectors[1]
+                prev_s2_text = f"S2: {prev_s2_time:.3f}"
+                prev_s2_color = self.sector_color_cache.get(prev_lap, {}).get(2)
+                if prev_s2_color is None:
+                    prev_s2_color = self.get_sector_color(
+                        prev_lap, 2, prev_s2_time, context_lap=prev_lap
+                    )
+            else:
+                prev_s2_text = "S2:"
+                prev_s2_color = (180, 180, 180, 180)
+            self.generate_textbox(
+                draw=draw,
+                x=prev_x,
+                y=prev_y,
+                text=prev_s2_text,
+                align="left",
+                color=prev_s2_color,
+                font_scale=0.5,
+            )
+            prev_s2_width = draw.textlength(prev_s2_text, font=small_font)
+            prev_x += prev_s2_width + 25
+
+            # S3 previous
+            if len(prev_sectors) >= 3 and prev_sectors[2] is not None:
+                prev_s3_time = prev_sectors[2]
+                prev_s3_text = f"S3: {prev_s3_time:.3f}"
+                prev_s3_color = self.sector_color_cache.get(prev_lap, {}).get(3)
+                if prev_s3_color is None:
+                    prev_s3_color = self.get_sector_color(
+                        prev_lap, 3, prev_s3_time, context_lap=prev_lap
+                    )
+            else:
+                prev_s3_text = "S3:"
+                prev_s3_color = (180, 180, 180, 180)
+            self.generate_textbox(
+                draw=draw,
+                x=prev_x,
+                y=prev_y,
+                text=prev_s3_text,
+                align="left",
+                color=prev_s3_color,
+                font_scale=0.5,
             )
 
     def convert_seconds(self, seconds):
@@ -917,51 +1224,17 @@ class dashGenerator:
         self, lap_number: int, lap_time: float, context_lap: int = None
     ) -> tuple:
         """
-        Determine color for lap time based on historical database context and session performance.
+        Determine color using temporal rules. Delegates to compute_lap_color.
 
-        Color Logic:
-        - Purple: Fastest time in database up to session date (historical best)
-        - Green: Fastest time in current session (but not faster than historical best)
-        - White: All other times
-
-        Args:
-            lap_number: The lap whose time we're coloring
-            lap_time: The time for that lap
-            context_lap: The current lap being processed (for "point in time" context)
-                        If None, uses lap_number as context
+        This keeps the public API intact while enabling unit testing of the pure logic.
         """
-        try:
-            # Use context_lap to determine what laps to consider for "fastest so far"
-            current_context = context_lap if context_lap is not None else lap_number
-
-            # Use cached historical fastest time (session-date bounded)
-            historical_fastest = self.historical_best_lap
-
-            # Get fastest in current session up to context lap
-            session_fastest_time = None
-            session_fastest_lap = None
-
-            for lap_num in range(1, current_context + 1):
-                if lap_num <= len(self.laps):
-                    current_lap_time = self.laps[lap_num - 1]
-                    if session_fastest_time is None or current_lap_time < session_fastest_time:
-                        session_fastest_time = current_lap_time
-                        session_fastest_lap = lap_num
-
-            # Determine color based on performance context
-            if historical_fastest is None or lap_time <= historical_fastest:
-                # This is a new historical best (or first ever time)
-                return (128, 0, 128, 255)  # Purple - historical best
-            elif session_fastest_lap == lap_number:
-                # This is the fastest in current session (but not historical best)
-                return (0, 255, 0, 255)  # Green - session best
-            else:
-                # Regular time
-                return (255, 255, 255, 200)  # White - normal time
-
-        except Exception as e:
-            logger.warning("Error determining lap color: %s", e)
-            return (255, 255, 255, 200)
+        session_laps = self.laps if isinstance(self.laps, list) else []
+        return compute_lap_color(
+            self.historical_best_lap,
+            session_laps,
+            lap_number,
+            context_lap,
+        )
 
     def get_fastest_lap_number_so_far(self, current_lap: int) -> int:
         """Get the lap number that has the fastest time up to and including current_lap"""
@@ -1016,51 +1289,63 @@ class dashGenerator:
         context_lap: int = None,
     ) -> tuple:
         """
-        Determine color for sector time based on historical database context and session performance.
+        Determine color with historical-first logic for sectors.
 
         Color Logic:
-        - Purple: Fastest time in database up to session date (historical best)
-        - Green: Fastest time in current session (but not faster than historical best)
+        - Purple: Fastest sector overall up to the session date (historical best)
+        - Green: Fastest in current session up to context_lap (but not purple)
         - Light Gray: All other times
 
-        Args:
-            lap_number: The lap whose sector time we're coloring
-            sector_number: Which sector (1, 2, or 3)
-            sector_time: The time for that sector
-            context_lap: The current lap being processed (for "point in time" context)
-                        If None, uses lap_number as context
+            Args:
+                lap_number: The lap whose sector time we're coloring
+                sector_number: Which sector (1, 2, or 3)
+                sector_time: The time for that sector
+                context_lap: The current lap being processed (for "point in time" context)
+                            If None, uses lap_number as context
         """
         try:
-            # Use context_lap to determine what laps to consider for "fastest so far"
+            # Determine context (inclusive)
             current_context = context_lap if context_lap is not None else lap_number
 
-            # Use cached historical fastest sector time (session-date bounded)
+            # Historical fastest strictly before this session (query if not cached)
             historical_fastest = self.historical_best_sector.get(sector_number)
+            if (
+                historical_fastest is None
+                and self.db
+                and (self.date_utc or self.session_date)
+                and self.track_name
+            ):
+                try:
+                    # Prefer precise UTC if available, else fall back to session_date
+                    if self.date_utc:
+                        historical_fastest = self.db.get_fastest_sector_before_datetime(
+                            self.date_utc, self.track_name, sector_number
+                        )
+                    else:
+                        historical_fastest = self.db.get_fastest_sector_up_to_date(
+                            self.session_date, self.track_name, sector_number
+                        )
+                    self.historical_best_sector[sector_number] = historical_fastest
+                except Exception:
+                    historical_fastest = None
+            if historical_fastest is not None and sector_time <= historical_fastest:
+                return (128, 0, 128, 255)  # Purple
 
-            # Get fastest in current session up to context lap
-            session_fastest_time = None
-            session_fastest_lap = None
-
+            # Otherwise, compute session fastest-so-far (inclusive)
+            session_fastest = None
             for lap_num in range(1, current_context + 1):
                 if (
                     lap_num in self.sector_times
                     and len(self.sector_times[lap_num]) >= sector_number
                 ):
-                    current_sector_time = self.sector_times[lap_num][sector_number - 1]  # 0-indexed
-                    if session_fastest_time is None or current_sector_time < session_fastest_time:
-                        session_fastest_time = current_sector_time
-                        session_fastest_lap = lap_num
+                    t = self.sector_times[lap_num][sector_number - 1]
+                    if session_fastest is None or t < session_fastest:
+                        session_fastest = t
 
-            # Determine color based on performance context
-            if historical_fastest is None or sector_time <= historical_fastest:
-                # This is a new historical best (or first ever time)
-                return (128, 0, 128, 255)  # Purple - historical best
-            elif session_fastest_lap == lap_number:
-                # This is the fastest in current session (but not historical best)
-                return (0, 255, 0, 255)  # Green - session best
-            else:
-                # Regular time
-                return (180, 180, 180, 180)  # Light gray - normal time
+            if session_fastest is not None and sector_time <= session_fastest:
+                return (0, 255, 0, 255)  # Green
+
+            return (180, 180, 180, 180)  # Light gray
 
         except Exception as e:
             logger.warning("Error determining sector color: %s", e)
@@ -1156,16 +1441,17 @@ class dashGenerator:
             logger.warning("Error updating lap times: %s", e)
 
     def _preprocess_speed_data(self):
-        """Preprocess speed data for each lap to enable graph visualization"""
+        """Preprocess speed and lean data per lap for graph visualization."""
         logger.info("Preprocessing speed data for lap graphs...")
 
         current_lap = 0
         lap_speeds = []
+        lap_leans = []
         lap_start_frame = None
         lap_end_frame = None
         lap_frame_count = 0
 
-        for i, row in enumerate(self.rows):
+        for row in self.rows:
             lap_num = int(row["Lap"])
             speed = float(row["Speed"])
             frame_num = int(row["Record"])
@@ -1174,6 +1460,7 @@ class dashGenerator:
                 # Store the previous lap's data
                 if current_lap > 0 and lap_speeds:
                     self.speed_graph_data[current_lap] = lap_speeds.copy()
+                    self.lean_graph_data[current_lap] = lap_leans.copy()
                     # Also store bounds for previous lap
                     if (
                         lap_start_frame is not None
@@ -1189,16 +1476,21 @@ class dashGenerator:
                 # Start new lap
                 current_lap = lap_num
                 lap_speeds = []
+                lap_leans = []
                 lap_start_frame = frame_num
                 lap_end_frame = frame_num
                 lap_frame_count = 0
 
-            if (
-                lap_num > 0 and lap_start_frame is not None
-            ):  # Only store data for actual laps (not lap 0)
+            # Only store data for actual laps (not lap 0)
+            if lap_num > 0 and lap_start_frame is not None:
                 # Calculate progress as frames from lap start
                 progress_frames = frame_num - lap_start_frame
                 lap_speeds.append((progress_frames, speed))
+                try:
+                    lean_val = abs(float(row.get("LeanAngle", 0.0)))
+                except Exception:
+                    lean_val = 0.0
+                lap_leans.append((progress_frames, float(lean_val)))
                 # Update bounds
                 lap_end_frame = frame_num
                 lap_frame_count += 1
@@ -1206,6 +1498,7 @@ class dashGenerator:
         # Store the last lap
         if current_lap > 0 and lap_speeds:
             self.speed_graph_data[current_lap] = lap_speeds.copy()
+            self.lean_graph_data[current_lap] = lap_leans.copy()
             if (
                 lap_start_frame is not None
                 and lap_end_frame is not None
@@ -1217,56 +1510,97 @@ class dashGenerator:
                     lap_frame_count,
                 )
 
-        logger.info(
-            "Speed data preprocessed for %d laps", len(self.speed_graph_data)
-        )
+        logger.info("Speed data preprocessed for %d laps", len(self.speed_graph_data))
+
+    def _resample_lap_to_lean_curve(self, lap_num):
+        """
+        Convert the lap's raw lean samples to a fixed-length normalized curve.
+
+        Returns a list of floats (length = self.speed_curve_points).
+        """
+        lap_data = self.lean_graph_data.get(lap_num)
+        if not lap_data:
+            return None
+        frames = [fi for fi, _ in lap_data]
+        leans = [lv for _, lv in lap_data]
+        total_frames = frames[-1] if frames else 0
+        if total_frames <= 0:
+            return None
+        result = []
+        for i in range(self.speed_curve_points):
+            frac = i / (self.speed_curve_points - 1)
+            target_frame = frac * total_frames
+            lo, hi = 0, len(frames) - 1
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if frames[mid] < target_frame:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            idx = max(0, min(lo, len(frames) - 1))
+            result.append(float(leans[idx]))
+        return result
 
     def _get_lap_color_for_speed_graph(self, lap_num, current_lap):
         """
-        Get color for speed graph lap line based on temporal database context.
+        Get color for a lap line in the speed graph using session-fastest-so-far.
 
-        Color Logic:
-        - Purple: Historical fastest lap (in database up to session date)
-        - Green: Fastest lap in current session (but not historical best)
+        Color Logic (graph):
+        - Purple: The lap in this session that is overall fastest up to date (<= historical best),
+              i.e., the lap that achieved or matched the database purple by this point
+        - Green: The fastest lap in this session (completed), if different from purple
         - White: Current lap being driven
+        - None: Not shown
 
-        Args:
-            lap_num: The lap number whose color we want
-            current_lap: The currently active lap number
+            Args:
+                lap_num: The lap number whose color we want
+                current_lap: The currently active lap number
         """
         try:
             # Current lap being driven is always white
             if lap_num == current_lap and current_lap > 0:
-                return (255, 255, 255, 255)  # White - current lap
+                return (255, 255, 255, 255)
 
-            # Use cached historical fastest lap time
-            historical_fastest = self.historical_best_lap
+            # Determine completed laps window
+            completed_upto = (
+                max(0, current_lap - 1) if current_lap > 0 else len(self.laps)
+            )
 
-            # Get this lap's time
-            if lap_num <= len(self.laps):
-                lap_time = self.laps[lap_num - 1]
-            else:
-                return (180, 180, 180, 120)  # Gray - invalid lap
+            # Compute purple lap number (a session lap that is <= historical best)
+            purple_lap_num = None
+            hb = self.historical_best_lap
+            if completed_upto > 0 and self.laps:
+                # Consider only completed laps
+                candidate_nums = list(range(1, completed_upto + 1))
+                if hb is not None:
+                    # Find the best lap that is <= historical best
+                    best_time = None
+                    for i in candidate_nums:
+                        t = self.laps[i - 1]
+                        if t is None:
+                            continue
+                        if t <= hb and (best_time is None or t < best_time):
+                            best_time = t
+                            purple_lap_num = i
 
-            # Get fastest in current session
-            session_fastest_time = min(self.laps) if self.laps else None
-            session_fastest_lap = None
-            if session_fastest_time is not None:
-                for i, time in enumerate(self.laps):
-                    if time == session_fastest_time:
-                        session_fastest_lap = i + 1  # Convert to 1-indexed
-                        break
+            # Compute green (session best among completed, excluding purple)
+            green_lap_num = None
+            if completed_upto > 0 and self.laps:
+                best_time = None
+                best_num = None
+                for i in range(1, completed_upto + 1):
+                    t = self.laps[i - 1]
+                    if best_time is None or t < best_time:
+                        best_time = t
+                        best_num = i
+                if best_num is not None and best_num != purple_lap_num:
+                    green_lap_num = best_num
 
-            # Determine color based on significance
-            if historical_fastest is None or lap_time <= historical_fastest:
-                # This is a historical best
-                return (128, 0, 128, 255)  # Purple - historical best
-            elif session_fastest_lap == lap_num:
-                # This is the session best (but not historical)
-                return (0, 255, 0, 255)  # Green - session best
-            else:
-                # This lap is not significant - will be discarded
-                return None  # Signal that this lap should not be shown
+            if lap_num == purple_lap_num:
+                return (128, 0, 128, 255)
+            if lap_num == green_lap_num:
+                return (0, 255, 0, 255)
+            return None
 
         except Exception as e:
             logger.warning("Error determining speed graph lap color: %s", e)
@@ -1274,59 +1608,64 @@ class dashGenerator:
 
     def _get_significant_laps_for_speed_graph(self, current_lap):
         """
-        Get list of significant laps to show in speed graph.
+            Get list of significant laps to show in speed graph.
 
         Returns only:
-        - Historical best lap (purple)
-        - Session best lap (green)
+        - Purple lap (a session lap that achieved or matched historical best by now)
+        - Green lap (session best, if different from purple)
         - Current lap being driven (white)
 
-        Args:
-            current_lap: The currently active lap number
+            Args:
+                current_lap: The currently active lap number
 
-        Returns:
-            List of lap numbers to show in speed graph
+            Returns:
+                List of lap numbers to show in speed graph
         """
         try:
             significant_laps = []
 
-            # Always include current lap if active
+            # Determine completed laps window
+            completed_upto = (
+                max(0, current_lap - 1) if current_lap > 0 else len(self.laps)
+            )
+
+            # Compute purple lap number (as per color function)
+            purple_lap_num = None
+            hb = self.historical_best_lap
+            if completed_upto > 0 and self.laps:
+                candidate_nums = list(range(1, completed_upto + 1))
+                if hb is not None:
+                    best_time = None
+                    for i in candidate_nums:
+                        t = self.laps[i - 1]
+                        if t is None:
+                            continue
+                        if t <= hb and (best_time is None or t < best_time):
+                            best_time = t
+                            purple_lap_num = i
+
+            # Compute green (session best among completed, excluding purple)
+            green_lap_num = None
+            if completed_upto > 0 and self.laps:
+                best_time = None
+                best_num = None
+                for i in range(1, completed_upto + 1):
+                    t = self.laps[i - 1]
+                    if best_time is None or t < best_time:
+                        best_time = t
+                        best_num = i
+                if best_num is not None and best_num != purple_lap_num:
+                    green_lap_num = best_num
+
+            # Assemble list: purple, green, current
+            if purple_lap_num is not None:
+                significant_laps.append(purple_lap_num)
+            if green_lap_num is not None:
+                significant_laps.append(green_lap_num)
             if current_lap > 0:
                 significant_laps.append(current_lap)
 
-            # Use cached historical fastest lap time
-            historical_fastest = self.historical_best_lap
-
-            # Get fastest in current session
-            session_fastest_time = min(self.laps) if self.laps else None
-            session_fastest_lap = None
-            if session_fastest_time is not None:
-                for i, time in enumerate(self.laps):
-                    if time == session_fastest_time:
-                        session_fastest_lap = i + 1  # Convert to 1-indexed
-                        break
-
-            # Add historical best if it exists and is completed
-            if historical_fastest is not None:
-                for i, lap_time in enumerate(self.laps):
-                    lap_num = i + 1
-                    if lap_time <= historical_fastest and lap_num != current_lap:
-                        if lap_num not in significant_laps:
-                            significant_laps.append(lap_num)
-                        break  # Only add the first one that matches
-
-            # Add session best if it exists, is completed, and different from historical
-            if session_fastest_lap is not None and session_fastest_lap != current_lap:
-                # Only add if it's not already added as historical best
-                is_historical_best = False
-                if historical_fastest is not None:
-                    lap_time = self.laps[session_fastest_lap - 1]
-                    is_historical_best = lap_time <= historical_fastest
-
-                if not is_historical_best and session_fastest_lap not in significant_laps:
-                    significant_laps.append(session_fastest_lap)
-
-            return sorted(significant_laps)
+            return sorted(set(significant_laps))
 
         except Exception as e:
             logger.warning("Error determining significant laps for speed graph: %s", e)
@@ -1353,25 +1692,102 @@ class dashGenerator:
         progress = max(0, min(1, frames_into_lap / lap_total_frames))
         return progress
 
+    def _resample_lap_to_curve(self, lap_num):
+        """
+        Convert the lap's raw speed samples to a fixed-length normalized curve.
+
+        Returns a list of floats (length = self.speed_curve_points).
+        """
+        lap_data = self.speed_graph_data.get(lap_num)
+        if not lap_data:
+            return None
+        # Build arrays of frame index and speed
+        frames = [fi for fi, _ in lap_data]
+        speeds = [sp for _, sp in lap_data]
+        total_frames = frames[-1] if frames else 0
+        if total_frames <= 0:
+            return None
+        # For each sample position, find nearest frame fraction
+        result = []
+        for i in range(self.speed_curve_points):
+            frac = i / (self.speed_curve_points - 1)
+            target_frame = frac * total_frames
+            # binary search for nearest index
+            lo, hi = 0, len(frames) - 1
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if frames[mid] < target_frame:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            idx = max(0, min(lo, len(frames) - 1))
+            result.append(float(speeds[idx]))
+        return result
+
+    def _save_session_speed_curve(self, lap_num):
+        """Persist the normalized speed curve for a lap in this session."""
+        try:
+            curve = self._resample_lap_to_curve(lap_num)
+            if not curve:
+                return
+            # First persist to DB for durability
+            try:
+                self.db.upsert_speed_curve(self.session_id, lap_num, curve)
+            except Exception as dbe:
+                logger.warning("Failed to upsert speed curve in DB: %s", dbe)
+        except Exception:
+            pass
+
+    def _save_session_lean_curve(self, lap_num):
+        """Persist the normalized lean curve for a lap in this session."""
+        try:
+            curve = self._resample_lap_to_lean_curve(lap_num)
+            if not curve:
+                return
+            try:
+                self.db.upsert_lean_curve(self.session_id, lap_num, curve)
+            except Exception as dbe:
+                logger.warning("Failed to upsert lean curve in DB: %s", dbe)
+        except Exception:
+            pass
+
     def draw_speed_graph(self, draw, current_row):
-        """Draw speed graph showing current and previous laps"""
+        """Draw speed graph at lower-right margin, size 20%w x 8%h, with indicator 2% above."""
         current_lap = int(current_row["Lap"])
         current_frame = int(current_row["Record"])
 
-        # Only show graph during active laps (> 0) or after completing laps
-        # Don't show during lap 0 unless we've completed actual laps
-        if current_lap == 0 and not self.hasShownLaps:
+        # Position: lower-right margin within 10% outer bounds
+        right_margin = int(self.width * self.margin_fraction)
+        bottom_margin = int(self.height * self.margin_fraction)
+        graph_x = self.width - right_margin - self.speed_graph_width
+        graph_y = self.height - bottom_margin - self.speed_graph_height
+
+        # Speed textbox above graph with half-line spacing
+        try:
+            raw_speed = str(current_row.get("Speed", "0"))
+            speed_text = (
+                (raw_speed[:-3] + " km/h") if len(raw_speed) >= 3 else raw_speed
+            )
+        except Exception:
+            speed_text = "0 km/h"
+        # Speed indicator: 2% above graph, right-aligned with graph right edge
+        indicator_gap = int(self.height * 0.02)
+        self.generate_textbox(
+            draw=draw,
+            x=graph_x + self.speed_graph_width,
+            y=max(0, graph_y - indicator_gap - self.fontsize),
+            text=speed_text,
+            align="right",
+            color=(255, 255, 255, 200),
+        )
+
+        # Only draw the graph once lap 1 has started (keep prior behavior)
+        if (current_lap == 0 and not self.hasShownLaps) or (
+            current_lap == 0 and len(self.speed_graph_data) == 0
+        ):
             return
 
-        # Only show if we're currently in a lap or have completed laps
-        if current_lap == 0 and len(self.speed_graph_data) == 0:
-            return
-
-        # Graph position - above the speed indicator in bottom left
-        graph_x = int(self.width * 0.08)
-        graph_y = int(self.height * 0.8 - self.speed_graph_height - self.fontsize * 0.2)
-
-        # Create semi-transparent background
+        # Background
         draw.rounded_rectangle(
             xy=(
                 graph_x - 5,
@@ -1385,112 +1801,99 @@ class dashGenerator:
             width=1,
         )
 
-        # Use new temporal database-aware lap selection
-        # Only show significant laps: historical best, session best, current lap
         laps_to_show = self._get_significant_laps_for_speed_graph(current_lap)
-
         if not laps_to_show:
             return
 
-        # Calculate maximum lap length (in frames/progress) for normalization
-        # This ensures all laps scale to the same width regardless of how long they took
-        max_lap_length = 0
-        for lap_num in laps_to_show:
-            if lap_num in self.speed_graph_data:
-                lap_data = self.speed_graph_data[lap_num]
-                if lap_data:
-                    # Find the maximum progress value (last frame of the lap)
-                    max_progress = max(frame_idx for frame_idx, speed in lap_data)
-                    max_lap_length = max(max_lap_length, max_progress)
-
-        if max_lap_length == 0:
-            return
-
-        # Draw each significant lap line
-        for i, lap_num in enumerate(laps_to_show):
-            if lap_num not in self.speed_graph_data:
-                continue
-
-            lap_data = self.speed_graph_data[lap_num]
-            if not lap_data:
-                continue
-
-            # Get color based on temporal database significance
-            color = self._get_lap_color_for_speed_graph(lap_num, current_lap)
-
-            # Skip laps that should not be shown (color is None)
-            if color is None:
-                continue
-
-            # Set line width
-            if lap_num == current_lap and current_lap > 0:
-                line_width = 3
-            else:
-                line_width = 2
-
-            # For progressive drawing, determine how much of this lap to show
-            if lap_num == current_lap and current_lap > 0:
-                # Current lap: show progress up to current frame
-                progress = self._get_current_lap_progress(current_frame, lap_num)
-                points_to_show = int(len(lap_data) * progress)
-                lap_data_to_draw = (
-                    lap_data[:points_to_show] if points_to_show > 0 else []
+        # Prior-session reference (purple)
+        if self.historical_purple_curve:
+            pts = []
+            for i, speed in enumerate(self.historical_purple_curve):
+                x_pos = (
+                    graph_x
+                    + (i / (self.speed_curve_points - 1)) * self.speed_graph_width
                 )
-            elif lap_num < current_lap or (current_lap == 0 and lap_num > 0):
-                # Completed laps: show entire lap
-                lap_data_to_draw = lap_data
-            else:
-                # Future laps: don't show
-                lap_data_to_draw = []
-
-            # Convert lap data to screen coordinates
-            points = []
-            for frame_idx, speed in lap_data_to_draw:
-                # Normalize frame position by maximum lap length (distance-based scaling)
-                x_pos = graph_x + (frame_idx / max_lap_length) * self.speed_graph_width
-                # Normalize speed (0 to maxspeed)
                 y_pos = (
                     graph_y
                     + self.speed_graph_height
-                    - (speed / float(self.maxspeed)) * self.speed_graph_height
+                    - (float(speed) / float(self.maxspeed)) * self.speed_graph_height
                 )
-                points.append((x_pos, y_pos))
+                pts.append((x_pos, y_pos))
+            if len(pts) >= 2:
+                for j in range(len(pts) - 1):
+                    draw.line([pts[j], pts[j + 1]], fill=(128, 0, 128, 200), width=2)
 
-            # Draw the line if we have enough points
-            if len(points) >= 2:
-                # Draw line segments directly (PIL handles alpha automatically in RGBA mode)
-                for j in range(len(points) - 1):
-                    draw.line([points[j], points[j + 1]], fill=color, width=line_width)
+        # Session lines
+        for lap_num in laps_to_show:
+            lap_data = self.speed_graph_data.get(lap_num)
+            if not lap_data:
+                continue
+            color = self._get_lap_color_for_speed_graph(lap_num, current_lap)
+            if color is None:
+                continue
+            line_width = 3 if (lap_num == current_lap and current_lap > 0) else 2
 
-                # If this is the current lap, show progress indicator
-                if lap_num == current_lap and current_lap > 0 and len(points) > 0:
-                    # Highlight current position (last point drawn)
-                    current_pos = points[-1]
+            # Determine draw window
+            if lap_num == current_lap and current_lap > 0:
+                progress = self._get_current_lap_progress(current_frame, lap_num)
+                bounds = self.lap_bounds.get(lap_num)
+                lap_total_frames = (
+                    bounds[2] if bounds else (lap_data[-1][0] if lap_data else 0)
+                )
+                cutoff = int(progress * lap_total_frames)
+                series = [(fi, sp) for (fi, sp) in lap_data if fi <= cutoff]
+            elif lap_num < current_lap or (current_lap == 0 and lap_num > 0):
+                series = lap_data
+            else:
+                series = []
+
+            bounds = self.lap_bounds.get(lap_num)
+            lap_total_frames = (
+                bounds[2] if bounds else (lap_data[-1][0] if lap_data else 0)
+            )
+            if lap_total_frames <= 0:
+                continue
+
+            pts = []
+            for fi, sp in series:
+                x_pos = graph_x + (fi / lap_total_frames) * self.speed_graph_width
+                y_pos = (
+                    graph_y
+                    + self.speed_graph_height
+                    - (sp / float(self.maxspeed)) * self.speed_graph_height
+                )
+                pts.append((x_pos, y_pos))
+            if len(pts) >= 2:
+                for j in range(len(pts) - 1):
+                    draw.line([pts[j], pts[j + 1]], fill=color, width=line_width)
+                if lap_num == current_lap and current_lap > 0:
+                    cx, cy = pts[-1]
                     draw.ellipse(
-                        (
-                            current_pos[0] - 4,
-                            current_pos[1] - 4,
-                            current_pos[0] + 4,
-                            current_pos[1] + 4,
-                        ),
+                        (cx - 4, cy - 4, cx + 4, cy + 4),
                         fill=(255, 255, 255, 255),
                         outline=(0, 255, 0, 255),
                         width=2,
                     )
 
-        # Add speed scale indicators
+        # Save completed lap curves
+        try:
+            if current_lap > 0:
+                completed = current_lap - 1
+                if completed > 0:
+                    self._save_session_speed_curve(completed)
+                    self._save_session_lean_curve(completed)
+        except Exception:
+            pass
+
+        # Scale labels
         scale_font_size = max(12, self.fontsize // 4)
         scale_font = self._get_font(scale_font_size)
-
-        # Draw max speed at top
         draw.text(
             (graph_x + self.speed_graph_width + 8, graph_y - 5),
             f"{int(float(self.maxspeed))}",
             font=scale_font,
             fill=(200, 200, 200, 200),
         )
-
-        # Draw 0 speed at bottom
         draw.text(
             (
                 graph_x + self.speed_graph_width + 8,
@@ -1500,14 +1903,133 @@ class dashGenerator:
             font=scale_font,
             fill=(200, 200, 200, 200),
         )
-
-        # Draw units
         draw.text(
             (
                 graph_x + self.speed_graph_width + 8,
                 graph_y + self.speed_graph_height // 2,
             ),
             "km/h",
+            font=scale_font,
+            fill=(150, 150, 150, 150),
+        )
+
+    def draw_lean_graph(self, draw, current_row):
+        """Draw lean graph at lower-left margin, size 20%w x 8%h, with centered indicator drawn elsewhere."""
+        current_lap = int(current_row["Lap"])
+        current_frame = int(current_row["Record"])
+
+        if current_lap == 0 and not self.hasShownLaps:
+            return
+        if current_lap == 0 and len(self.lean_graph_data) == 0:
+            return
+
+        graph_width = self.speed_graph_width
+        graph_height = self.speed_graph_height
+        left_margin = int(self.width * self.margin_fraction)
+        bottom_margin = int(self.height * self.margin_fraction)
+        graph_x = left_margin
+        graph_y = self.height - bottom_margin - graph_height
+
+        # Background
+        draw.rounded_rectangle(
+            xy=(
+                graph_x - 5,
+                graph_y - 5,
+                graph_x + graph_width + 5,
+                graph_y + graph_height + 5,
+            ),
+            radius=8,
+            fill=(30, 30, 30, 120),
+            outline=(100, 100, 100, 180),
+            width=1,
+        )
+
+        # Prior-session reference
+        if self.historical_purple_lean_curve and self.max_lean > 0:
+            pts = []
+            for i, lv in enumerate(self.historical_purple_lean_curve):
+                x_pos = graph_x + (i / (self.speed_curve_points - 1)) * graph_width
+                y_pos = (
+                    graph_y
+                    + graph_height
+                    - (float(lv) / float(self.max_lean)) * graph_height
+                )
+                pts.append((x_pos, y_pos))
+            if len(pts) >= 2:
+                for j in range(len(pts) - 1):
+                    draw.line([pts[j], pts[j + 1]], fill=(128, 0, 128, 200), width=2)
+
+        # Session lines
+        laps_to_show = self._get_significant_laps_for_speed_graph(current_lap)
+        if not laps_to_show:
+            return
+        for lap_num in laps_to_show:
+            lap_data = self.lean_graph_data.get(lap_num)
+            if not lap_data:
+                continue
+            color = self._get_lap_color_for_speed_graph(lap_num, current_lap)
+            if color is None:
+                continue
+            line_width = 3 if (lap_num == current_lap and current_lap > 0) else 2
+
+            if lap_num == current_lap and current_lap > 0:
+                progress = self._get_current_lap_progress(current_frame, lap_num)
+                bounds = self.lap_bounds.get(lap_num)
+                lap_total_frames = (
+                    bounds[2] if bounds else (lap_data[-1][0] if lap_data else 0)
+                )
+                cutoff = int(progress * lap_total_frames)
+                series = [(fi, lv) for (fi, lv) in lap_data if fi <= cutoff]
+            elif lap_num < current_lap or (current_lap == 0 and lap_num > 0):
+                series = lap_data
+            else:
+                series = []
+
+            bounds = self.lap_bounds.get(lap_num)
+            lap_total_frames = (
+                bounds[2] if bounds else (lap_data[-1][0] if lap_data else 0)
+            )
+            if lap_total_frames <= 0:
+                continue
+            pts = []
+            for fi, lv in series:
+                x_pos = graph_x + (fi / lap_total_frames) * graph_width
+                y_pos = (
+                    graph_y
+                    + graph_height
+                    - (float(lv) / float(self.max_lean)) * graph_height
+                )
+                pts.append((x_pos, y_pos))
+            if len(pts) >= 2:
+                for j in range(len(pts) - 1):
+                    draw.line([pts[j], pts[j + 1]], fill=color, width=line_width)
+                if lap_num == current_lap and current_lap > 0:
+                    cx, cy = pts[-1]
+                    draw.ellipse(
+                        (cx - 4, cy - 4, cx + 4, cy + 4),
+                        fill=(255, 255, 255, 255),
+                        outline=(0, 255, 0, 255),
+                        width=2,
+                    )
+
+        # Scale labels
+        scale_font_size = max(12, self.fontsize // 4)
+        scale_font = self._get_font(scale_font_size)
+        draw.text(
+            (graph_x + graph_width + 8, graph_y - 5),
+            f"{int(self.max_lean)}",
+            font=scale_font,
+            fill=(200, 200, 200, 200),
+        )
+        draw.text(
+            (graph_x + graph_width + 8, graph_y + graph_height - 15),
+            "0",
+            font=scale_font,
+            fill=(200, 200, 200, 200),
+        )
+        draw.text(
+            (graph_x + graph_width + 8, graph_y + graph_height // 2),
+            "deg",
             font=scale_font,
             fill=(150, 150, 150, 150),
         )
@@ -1524,16 +2046,40 @@ class dashGenerator:
         )
         logging.info(" lat and lon: %s %s", self.lat, self.lon)
 
-        # which is the bigger dimension - ie how do we scale?
-        if self.lat > self.lon:
-            self.trackheight = int(500 * self.lon / self.lat)
-            self.trackwidth = 500
-        else:
-            self.trackheight = 500
-            self.trackwidth = int(500 * self.lat / self.lon)
+        # Determine available box for the track map:
+        # between the 10% top margin and the speed indicator above the speed graph,
+        # and aligned to the 10% right margin. Width is capped to speed graph width
+        # (for visual balance) and any maxtracksize constraints.
+        top_margin = int(self.height * self.margin_fraction)
+        right_margin = int(self.width * self.margin_fraction)
+        bottom_margin = int(self.height * self.margin_fraction)
+        indicator_gap = int(self.height * 0.02)
+        graph_y = self.height - bottom_margin - self.speed_graph_height
+        speed_indicator_top = max(0, graph_y - indicator_gap - self.fontsize)
 
-        self.latscaling = int(self.trackwidth - self.polygonmargin * 2) / self.lat
-        self.lonscaling = int(self.trackheight - self.polygonmargin * 2) / self.lon
+        target_max_height = max(50, speed_indicator_top - top_margin - 4)
+        target_max_width = max(50, min(self.maxtracksize, self.speed_graph_width))
+
+        # Guard against invalid aspect due to zero span
+        lat_span = max(self.lat, 1e-6)
+        lon_span = max(self.lon, 1e-6)
+
+        # Fit by width then by height; choose the one that fits within both bounds
+        width_by_w = target_max_width
+        height_by_w = target_max_width * (lon_span / lat_span)
+
+        height_by_h = target_max_height
+        width_by_h = target_max_height * (lat_span / lon_span)
+
+        if height_by_w <= target_max_height:
+            self.trackwidth = int(width_by_w)
+            self.trackheight = int(max(1, height_by_w))
+        else:
+            self.trackheight = int(height_by_h)
+            self.trackwidth = int(max(1, width_by_h))
+
+        self.latscaling = (self.trackwidth - self.polygonmargin * 2) / lat_span
+        self.lonscaling = (self.trackheight - self.polygonmargin * 2) / lon_span
 
         logging.info("latscaling: %s ", self.latscaling)
         logging.info("lonscaling: %s ", self.lonscaling)
@@ -1759,6 +2305,7 @@ class dashGenerator:
             except Exception as e:
                 logger.error("Error in ffmpeg_processor: %s", e)
                 raise
+
         # Start both generators concurrently
         logger.debug("Creating image generation task...")
         image_task = asyncio.create_task(image_generator())
@@ -1769,13 +2316,13 @@ class dashGenerator:
         logger.info("Image generation and ffmpeg processing started")
 
         # Wait for both coordination tasks to complete
-        logger.debug("Waiting for image generation and ffmpeg coordination to complete...")
+        logger.debug(
+            "Waiting for image generation and ffmpeg coordination to complete..."
+        )
         await asyncio.gather(image_task, ffmpeg_task)
 
         # CRITICAL: Wait for ALL individual ffmpeg tasks to actually finish
-        logger.info(
-            f"Waiting for {len(ffmpeg_tasks)} ffmpeg tasks to complete..."
-        )
+        logger.info(f"Waiting for {len(ffmpeg_tasks)} ffmpeg tasks to complete...")
         if ffmpeg_tasks:
             await asyncio.gather(*ffmpeg_tasks)
             logger.info("All ffmpeg video segments completed successfully")
@@ -1876,6 +2423,7 @@ class dashGenerator:
         # This balances memory cleanup with performance (avoids aggressive GC overhead)
         if (batch_idx + 1) % 3 == 0:
             import gc
+
             gc.collect()  # Clean up memory every 3 batches
 
     def _generate_image_with_cleanup(self, row, font_cache):
@@ -1895,18 +2443,14 @@ class dashGenerator:
 
     async def _generate_and_queue_batch(self, batch_rows, batch_idx, completed_batches):
         """Generate images for a batch and queue when ready - OPTIMIZED"""
-        logger.info(
-            "Starting batch %d (%d frames)", batch_idx + 1, len(batch_rows)
-        )
+        logger.info("Starting batch %d (%d frames)", batch_idx + 1, len(batch_rows))
 
         # Generate images for this batch using the optimized version
         await self._generate_batch_images(batch_rows, batch_idx)
 
         # Queue this batch for FFmpeg processing
         await completed_batches.put((batch_idx, batch_rows))
-        logger.info(
-            "Batch %d images ready - queued for ffmpeg", batch_idx + 1
-        )
+        logger.info("Batch %d images ready - queued for ffmpeg", batch_idx + 1)
 
     async def _create_video_segment(
         self, batch_idx, segment_path, max_concurrent, batch_rows
@@ -1956,7 +2500,9 @@ class dashGenerator:
                     logger.warning("Frame file missing: %s", frame_file)
 
             if frame_count == 0:
-                logger.error("Batch %d: No frames found! Skipping ffmpeg.", batch_idx + 1)
+                logger.error(
+                    "Batch %d: No frames found! Skipping ffmpeg.", batch_idx + 1
+                )
                 return
 
             logger.info(
@@ -1982,61 +2528,95 @@ class dashGenerator:
 
             stream = ffmpeg.input(batch_pattern, pattern_type="glob", framerate=25)
             if self.video_encoder == "prores_ks":
-                cmd = (
-                    stream
-                    .output(
-                        segment_path,
-                        vcodec=self.video_encoder,
-                        pix_fmt=self.video_pix_fmt,
-                        qscale=4,
-                    )
-                    .overwrite_output()
-                )
+                cmd = stream.output(
+                    segment_path,
+                    vcodec=self.video_encoder,
+                    pix_fmt=self.video_pix_fmt,
+                    qscale=4,
+                ).overwrite_output()
             elif self.video_encoder == "prores_videotoolbox":
-                cmd = (
-                    stream
-                    .output(
-                        segment_path,
-                        vcodec=self.video_encoder,
-                        pix_fmt=self.video_pix_fmt,
-                    )
-                    .overwrite_output()
-                )
+                cmd = stream.output(
+                    segment_path,
+                    vcodec=self.video_encoder,
+                    # Let ffmpeg choose ayuv64le (supports alpha) to avoid incompatible requests
+                    # and allow software fallback if hardware session is busy/not supported
+                    allow_sw=1,
+                ).overwrite_output()
             elif self.video_encoder == "hevc_videotoolbox":
-                cmd = (
-                    stream
-                    .output(
-                        segment_path,
-                        vcodec=self.video_encoder,
-                        pix_fmt=self.video_pix_fmt,
-                        vtag="hvc1",
-                        **{"b:v": "20M"},
-                    )
-                    .overwrite_output()
-                )
+                cmd = stream.output(
+                    segment_path,
+                    vcodec=self.video_encoder,
+                    pix_fmt=self.video_pix_fmt,
+                    vtag="hvc1",
+                    **{"b:v": "20M", "allow_sw": 1},
+                ).overwrite_output()
+            elif self.video_encoder == "hevc_nvenc":
+                cmd = stream.output(
+                    segment_path,
+                    vcodec="hevc_nvenc",
+                    pix_fmt=self.video_pix_fmt,  # yuv420p for preview
+                    **{"b:v": "20M", "preset": "p5"},
+                ).overwrite_output()
+            elif self.video_encoder == "libx265":
+                cmd = stream.output(
+                    segment_path,
+                    vcodec="libx265",
+                    pix_fmt=self.video_pix_fmt,  # yuv420p for preview
+                    **{"x265-params": "log-level=error", "crf": 20},
+                ).overwrite_output()
             else:
-                cmd = (
-                    stream
-                    .output(
-                        segment_path,
-                        vcodec="prores_ks",
-                        pix_fmt="yuva444p10le",
-                        qscale=4,
-                    )
-                    .overwrite_output()
-                )
+                cmd = stream.output(
+                    segment_path,
+                    vcodec="prores_ks",
+                    pix_fmt="yuva444p10le",
+                    qscale=4,
+                ).overwrite_output()
             logger.debug("FFmpeg command: %s", " ".join(cmd.compile()))
 
             # Run FFmpeg without blocking event loop
-            await asyncio.to_thread(self._run_ffmpeg_with_nice, cmd)
+            try:
+                await asyncio.to_thread(self._run_ffmpeg_with_nice, cmd)
+            except Exception as enc_err:
+                # Hardware encoder likely failed (busy/unsupported or bad pix_fmt).
+                logger.warning(
+                    "FFmpeg hardware encode failed for %s (batch %d): %s. Falling back to %s.",
+                    self.video_encoder,
+                    batch_idx + 1,
+                    enc_err,
+                    "libx265" if self.preview_no_alpha else "prores_ks",
+                )
+                # Switch encoder globally for remaining segments as well
+                if self.preview_no_alpha:
+                    self.video_encoder = "libx265"
+                    self.video_pix_fmt = "yuv420p"
+                    cmd_sw = stream.output(
+                        segment_path,
+                        vcodec=self.video_encoder,
+                        pix_fmt=self.video_pix_fmt,
+                        **{"x265-params": "log-level=error", "crf": 20},
+                    ).overwrite_output()
+                else:
+                    self.video_encoder = "prores_ks"
+                    self.video_pix_fmt = "yuva444p10le"
+                    cmd_sw = stream.output(
+                        segment_path,
+                        vcodec=self.video_encoder,
+                        pix_fmt=self.video_pix_fmt,
+                        qscale=4,
+                    ).overwrite_output()
+                await asyncio.to_thread(self._run_ffmpeg_with_nice, cmd_sw)
 
             # One-time verification: ensure HEVC output actually preserves alpha; otherwise fallback to ProRes
             if (
-                self.video_encoder == "hevc_videotoolbox"
+                not self.preview_no_alpha
+                and self.video_encoder == "hevc_videotoolbox"
                 and not getattr(self, "_validated_alpha", False)
             ):
                 try:
+                    import subprocess
+
                     result = await asyncio.to_thread(
+                        subprocess.run,
                         [
                             "ffprobe",
                             "-v",
@@ -2063,19 +2643,19 @@ class dashGenerator:
                         self.video_encoder = "prores_ks"
                         self.video_pix_fmt = "yuva444p10le"
                         # Re-encode current segment as ProRes with alpha
-                        cmd_fallback = (
-                            stream
-                            .output(
-                                segment_path,
-                                vcodec=self.video_encoder,
-                                pix_fmt=self.video_pix_fmt,
-                                qscale=4,
-                            )
-                            .overwrite_output()
+                        cmd_fallback = stream.output(
+                            segment_path,
+                            vcodec=self.video_encoder,
+                            pix_fmt=self.video_pix_fmt,
+                            qscale=4,
+                        ).overwrite_output()
+                        await asyncio.to_thread(
+                            self._run_ffmpeg_with_nice, cmd_fallback
                         )
-                        await asyncio.to_thread(self._run_ffmpeg_with_nice, cmd_fallback)
                     else:
-                        logger.info("Verified HEVC pix_fmt %s includes alpha", out_pix_fmt)
+                        logger.info(
+                            "Verified HEVC pix_fmt %s includes alpha", out_pix_fmt
+                        )
                     self._validated_alpha = True
                 except Exception as ve:
                     logger.warning("Alpha verification failed: %s", ve)
@@ -2246,12 +2826,21 @@ class dashGenerator:
             # Apply font scaling using cached fonts
             scaled_fontsize = int(self.fontsize * font_scale)
             font = self._get_font(scaled_fontsize)
-        draw_point = (x, y + 6)
         length = draw.textlength(text, font=font)
+        # Compute anchored x based on alignment
+        if align == "right":
+            x0 = int(x - length)
+        elif align == "center":
+            x0 = int(x - length / 2)
+        else:
+            x0 = int(x)
+        if x0 < 0:
+            x0 = 0
+        draw_point = (x0, y + 6)
         draw.rounded_rectangle(
             xy=(
-                (x, y + self.fontsize * 0.2),
-                (x + length, y + self.fontsize + self.fontsize * 0.2),
+                (x0, y + self.fontsize * 0.2),
+                (x0 + length, y + self.fontsize + self.fontsize * 0.2),
             ),
             radius=5,
             fill=(50, 50, 50, 80),
@@ -2259,8 +2848,15 @@ class dashGenerator:
         )
         draw.text(draw_point, text, font=font, fill=color, align=align)
 
-
-    def generate_image(self, row=dict, font_cache=None, image_template=None):
+    def generate_image(self, row=None, font_cache=None, image_template=None):
+        # Defensive: ensure row is a mapping
+        if row is None:
+            row = {}
+        elif not isinstance(row, dict):
+            try:
+                row = dict(row)
+            except Exception:
+                row = {}
         # Initialize or use provided font cache for performance
         if font_cache is None:
             font_cache = {}
@@ -2282,39 +2878,34 @@ class dashGenerator:
         else:
             img = Image.new("RGBA", (self.width, self.height), (0, 0, 0, 0))
 
+        # Extract fields
         frame = row["Record"]
-        speed = row["Speed"]
-        speed = speed[:-3] + " km/h"
-        lap = "Lap: " + row["Lap"]
-        lean = float(row["LeanAngle"])
-        orglean = int(round(lean))
-        if lean > 0:
-            lean = str(round(lean))
-        else:
-            lean = str(round(-lean))
-
-        # Extra sensors (kept for parity)
-        gforcez = "gforcez" + str(row["GForceZ"])  # noqa: F841
-        gyrox = "gyrox" + str(row["GyroX"])  # noqa: F841
-        gyroy = "gyroy" + str(row["GyroY"])  # noqa: F841
-        gyroz = "gyroz" + str(row["GyroZ"])  # noqa: F841
-
-        lean = lean + " deg"
+        speed_str = row["Speed"]
+        speed = speed_str[:-3] + " km/h"
+        lap_label = "Lap: " + row["Lap"]
+        lean_val = float(row["LeanAngle"])
+        orglean = int(round(lean_val))
+        lean_text = f"{abs(round(lean_val))} deg"
         gforce = row["GForceX"]
 
         filename = self.foldername + "frame" + str(int(frame)).rjust(8, "0") + ".png"
         draw = ImageDraw.Draw(img)
 
+        # Margins
+        left_margin = int(self.width * self.margin_fraction)
+        top_margin = int(self.height * self.margin_fraction)
+        right_margin = int(self.width * self.margin_fraction)
+        bottom_margin = int(self.height * self.margin_fraction)
+
+        # Upper-left: current lap info
         current_lap_number = int(row["Lap"])
         current_lap_time = 0.0
-        lap_info_x = self.width * 0.08
-        lap_info_y = 50
-
+        lap_info_x = left_margin
+        lap_info_y = top_margin
         if current_lap_number > 0:
             if current_lap_number != self.last_lap_number:
                 self.update_lap_times(current_lap_number)
                 self.last_lap_number = current_lap_number
-
             current_lap_time = self.get_current_lap_time(row)
 
             current_frame = int(row["Record"])
@@ -2322,82 +2913,157 @@ class dashGenerator:
             if bounds:
                 lap_start, lap_end, _ = bounds
                 if lap_end > lap_start:
-                    current_progress = (current_frame - lap_start) / (lap_end - lap_start)
-                    if current_progress >= 0.99 and current_lap_number not in self.completed_sectors:
+                    progress = (current_frame - lap_start) / (lap_end - lap_start)
+                    if (
+                        progress >= 0.99
+                        and current_lap_number not in self.completed_sectors
+                    ):
                         try:
-                            self.db.store_lap(self.session_id, current_lap_number, current_lap_time)
-                            try:
-                                if current_lap_time > 0 and (
-                                    self.historical_best_lap is None
-                                    or current_lap_time <= self.historical_best_lap
-                                ):
-                                    self.historical_best_lap = current_lap_time
-                            except Exception:
-                                pass
+                            self.db.store_lap(
+                                self.session_id, current_lap_number, current_lap_time
+                            )
+                            # Do not mutate self.historical_best_lap here; it represents prior sessions only
                             self.completed_sectors[current_lap_number] = set([1, 2, 3])
                         except Exception:
                             pass
 
+            # Lap title + timer
             if current_lap_time > 0:
                 minutes, seconds = self.convert_seconds(int(current_lap_time))
-                timer_text = f" - {minutes}:{str(int(seconds)).zfill(2)}.{str(int((current_lap_time % 1) * 100)).zfill(2)}"
-                lap_with_timer = lap + timer_text
+                timer = f" - {minutes}:{str(int(seconds)).zfill(2)}.{str(int((current_lap_time % 1) * 100)).zfill(2)}"
+                lap_text = lap_label + timer
             else:
-                lap_with_timer = lap
+                lap_text = lap_label
 
             self.generate_textbox(
                 draw=draw,
                 x=lap_info_x,
                 y=lap_info_y,
-                text=lap_with_timer,
+                text=lap_text,
                 align="left",
                 color=(255, 255, 255, 200),
             )
+            # Two lines of sector times below
+            self.draw_sector_counter_with_colors(
+                draw, row, lap_info_x, lap_info_y + self.fontsize * 1.2
+            )
 
-            self.draw_sector_counter_with_colors(draw, row, lap_info_x, lap_info_y + self.fontsize * 1.2)
-
+        # Last laps list (max 6)
         if current_lap_number >= 1 or self.hasShownLaps:
             lapcnt = 1
             self.hasShownLaps = True
             completed_laps = max(0, current_lap_number - 1)
             if current_lap_number == 0:
                 completed_laps = 999
-            max_show = self.max_lap_times_shown
-            start_lap_to_show = max(1, completed_laps - max_show + 1)
-            for lap in self.laps:
+            start_lap_to_show = max(1, completed_laps - self.max_lap_times_shown + 1)
+            for lap_time in self.laps:
                 if lapcnt < start_lap_to_show:
                     lapcnt += 1
                     continue
                 if lapcnt <= completed_laps:
-                    lap_color = self.get_lap_color(lapcnt, lap, completed_laps)
+                    lap_color = self.get_lap_color(lapcnt, lap_time, completed_laps)
                     font_scale = 0.8
+                    text = (
+                        "Lap "
+                        + str(lapcnt)
+                        + ": "
+                        + str(self.convert_seconds(int(str(lap_time).split(".")[0]))[0])
+                        + ":"
+                        + str(
+                            self.convert_seconds(int(str(lap_time).split(".")[0]))[1]
+                        ).zfill(2)
+                        + "."
+                        + str(lap_time).split(".")[1]
+                    )
                     self.generate_textbox(
                         draw=draw,
                         x=lap_info_x,
-                        y=lap_info_y + self.fontsize * 2.5 + self.fontsize * 0.15 * lapcnt + self.fontsize * lapcnt * font_scale,
-                        text="Lap "
-                        + str(lapcnt)
-                        + ": "
-                        + str(self.convert_seconds(int(str(lap).split(".")[0]))[0])
-                        + ":"
-                        + str(self.convert_seconds(int(str(lap).split(".")[0]))[1]).zfill(2)
-                        + "."
-                        + str(lap).split(".")[1],
+                        y=lap_info_y
+                        + self.fontsize * 2.5
+                        + self.fontsize * 0.15 * lapcnt
+                        + self.fontsize * lapcnt * font_scale,
+                        text=text,
                         align="left",
                         color=lap_color,
                         font_scale=font_scale,
                     )
                 lapcnt += 1
 
-        self.generate_textbox(draw=draw, x=self.width * 0.08, y=self.height * 0.8, text=speed, font=font_cache.get("main"))
+        # Graphs
         self.draw_speed_graph(draw, row)
-        drawimage = self.draw_position(row, self.trackimage)
-        img.paste(drawimage, (self.width - int(self.trackwidth) - int(self.trackwidth * 1), 50))
-        overlay = self.arrow_images.get(orglean)
-        if overlay:
-            img.paste(overlay, (int(self.width * 0.8), int(self.height * 0.74)), overlay)
-        self.generate_textbox(draw=draw, x=self.width * 0.832, y=self.height * 0.74, text=lean, font=font_cache.get("main"))
+        self.draw_lean_graph(draw, row)
 
+        # Track map at top-right
+        drawimage = self.draw_position(row, self.trackimage)
+        if drawimage:
+            img.paste(
+                drawimage,
+                (self.width - right_margin - int(self.trackwidth), top_margin),
+            )
+
+        # Lean arrow overlay centered above lean graph
+        # Find best available overlay: exact degree or nearest available within range
+        overlay = self.arrow_images.get(orglean)
+        if overlay is None and self.arrow_images:
+            try:
+                # Choose the closest available key by absolute diff
+                closest_deg = min(
+                    self.arrow_images.keys(), key=lambda d: abs(d - orglean)
+                )
+                overlay = self.arrow_images.get(closest_deg)
+            except Exception:
+                overlay = None
+        lean_graph_x = left_margin
+        lean_graph_y = self.height - bottom_margin - self.speed_graph_height
+        indicator_gap = int(self.height * 0.02)
+        if overlay:
+            try:
+                ow, oh = overlay.size
+            except Exception:
+                ow = overlay.width if hasattr(overlay, "width") else 50
+                oh = overlay.height if hasattr(overlay, "height") else 50
+            # Left align arrow with graph
+            arrow_x = lean_graph_x
+            arrow_y = max(0, lean_graph_y - oh - indicator_gap)
+            img.paste(overlay, (arrow_x, arrow_y), overlay)
+            text_font = self._get_font(int(self.fontsize * 0.8))
+            # Left align text underneath/inside arrow area
+            try:
+                bbox = text_font.getbbox(lean_text)
+                text_h = bbox[3] - bbox[1]
+            except Exception:
+                text_h = int(self.fontsize * 0.8)
+            # Center text within the arrow area horizontally and vertically
+            try:
+                tb = text_font.getbbox(lean_text)
+                text_w = tb[2] - tb[0]
+                text_h = tb[3] - tb[1]
+            except Exception:
+                text_w = int(self.fontsize * 1.2)
+                text_h = int(self.fontsize * 0.8)
+            text_x = arrow_x + max(0, (ow - text_w) // 2)
+            text_y = arrow_y + max(0, (oh - text_h) // 2)
+            draw.text(
+                (text_x + 1, text_y + 1), lean_text, font=text_font, fill=(0, 0, 0, 180)
+            )
+            draw.text(
+                (text_x, text_y), lean_text, font=text_font, fill=(255, 255, 255, 220)
+            )
+        else:
+            text_font = self._get_font(int(self.fontsize * 0.8))
+            try:
+                tb = text_font.getbbox(lean_text)
+                text_w = tb[2] - tb[0]
+            except Exception:
+                text_w = int(self.fontsize * 1.2)
+            # Center horizontally over the lean graph
+            text_x = lean_graph_x + max(0, (self.speed_graph_width - text_w) // 2)
+            text_y = max(0, lean_graph_y - int(self.fontsize * 0.8) - indicator_gap)
+            draw.text(
+                (text_x, text_y), lean_text, font=text_font, fill=(255, 255, 255, 220)
+            )
+
+        # Optional G meter
         if self.show_g_meter:
             if float(gforce) > 0:
                 gtext = "DEC " + str(round(float(gforce), 2)) + "G"
@@ -2405,8 +3071,16 @@ class dashGenerator:
             else:
                 gtext = "ACC " + str(round(-float(gforce), 2)) + "G"
                 gcolor = (20, 255, 20, 200)
-            self.generate_textbox(draw=draw, x=self.width * 0.8, y=self.height * 0.8, text=gtext, color=gcolor, align="right")
+            self.generate_textbox(
+                draw=draw,
+                x=self.width * 0.8,
+                y=self.height * 0.8,
+                text=gtext,
+                color=gcolor,
+                align="right",
+            )
 
+        # Save
         img.save(filename, "PNG", compress_level=1)
         self.log.append("Saved file " + filename)
         try:
@@ -2416,3 +3090,4 @@ class dashGenerator:
                 img.close()
         except Exception:
             pass
+        return True
