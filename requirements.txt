@@ -60,7 +60,7 @@ pathspec==0.12.1
     # via
     #   -r requirements.in
     #   black
-pillow==11.3.0
+pillow==12.1.1
     # via
     #   -r requirements.in
     #   cairosvg
