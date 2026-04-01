@@ -10,7 +10,7 @@ anyio==4.9.0
     # via
     #   -r requirements.in
     #   watchfiles
-black==25.1.0
+black==26.3.1
     # via -r requirements.in
 cairocffi==1.7.1
     # via
@@ -56,7 +56,7 @@ packaging==25.0
     #   -r requirements.in
     #   black
     #   pytest
-pathspec==0.12.1
+pathspec==1.0.4
     # via
     #   -r requirements.in
     #   black
@@ -89,6 +89,8 @@ python-dotenv==1.1.1
     # via -r requirements.in
 python-multipart==0.0.20
     # via -r requirements.in
+pytokens==0.4.1
+    # via black
 pyyaml==6.0.2
     # via -r requirements.in
 rich==14.1.0
